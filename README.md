@@ -1,6 +1,6 @@
 # fluent-bridge
 
-**一个 Agent 可以在两台控制电脑上完成移液、交接、读板和核验。** 两边分别在本机执行命令，同一块板按顺序交接。Python 3.10+，仅标准库，无需 pip。
+**已验证的实验只需一次总授权，AI 可以连续完成多轮移液、搬板、读板、回板和配方反算。** 两台控制电脑各用本机命令，同一块板顺序交接。Python 3.10+，仅标准库。
 
 | 在哪台电脑运行 | 入口 | 负责什么 |
 |---|---|---|
@@ -8,16 +8,27 @@
 | 星磐总控主机 | [synpan_run.py](tools/synpan_run.py) | 本机回环选岛、物料登记、冻结工艺下单、卡板恢复、原始 XML 校验 |
 | AI 操作员 | [AGENTS.md](AGENTS.md) · [PROMPT.md](PROMPT.md) · [Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md) | 分级、交接、核对证据。[故障排查](skills/biofoundry-fluent-synpan-loop/references/PITFALLS_AND_RECOVERY.md) · [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md) |
 
+## 有序放权
+
+| 等级 | 何时使用 | AI 可以做什么 |
+|---|---|---|
+| **L1 首跑或观察** | 新台面、新方法、新液类 | 每步先 dry-run，真机单步确认。清水闭环跑通一次后可升 L2 |
+| **L2 日常默认** | 当次实验已获总授权，方法通过原厂仿真，工艺冻结，初始台面已核实 | 在授权轮次内自动复核现场和回执，连贯执行，无需逐步请示 |
+| **L3 人工确认** | 触及下列四条红线 | 停下，只报三行，分别写当前状态、推荐与备选方案、最坏后果 |
+
+1. 挂头重初始化（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）。
+2. 未确认换满盒就重置吸头计数（`Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 或确认 `fresh DiTis`）。
+3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或原因不明也须人工核查。
+4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文不全不能点击。
+
 ```mermaid
 flowchart LR
-  A[同一份计划] --> B[Fluent 预演和原厂仿真]
-  B --> C[现场确认后真机移液]
-  C --> D[现场确认板在 3-1]
-  D --> E[星磐单任务与读板]
-  E --> F[任务 8 / 设备空闲 / 板回 4-1]
-  F --> G[本次 XML 与 96 孔 CSV]
-  E -->|卡板| H[查日志并请求人工确认]
-  H --> I[按批准的步骤恢复并核对板位]
+  A[Fluent 移液并送到 3-1] --> B[星磐按需同步并下单读板]
+  B --> C[核实退到 4-1 和原始 XML]
+  C -->|96 孔有效| D[Fluent 回板并离线反算]
+  D -->|还有授权轮次| A
+  B -->|唯一已知纯解析异常| E[退到 4-1 并报告读数无效]
+  B -->|机械故障或故障不明| F[L3 停下请示]
 ```
 
 ## 五分钟上手
@@ -56,30 +67,40 @@ $text = (Get-Content tools/fluent_bridge/profiles.local.json -Raw -Encoding UTF8
 python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json
 ```
 
-核对 `summary`、`worklist_lines` 和 `worklist_preview`。以下命令**分阶段单独运行**，先查 [A/B/C 门禁](AGENTS.md)。保留原入口的行为，省略 `--dry-run` 时会按所选模式执行。
+核对 `summary`、`worklist_lines` 和 `worklist_preview`。按 [L1 / L2 / L3 约定](AGENTS.md) 执行。显式指定模式，省略 `--dry-run` 时会实际运行。
 
 | 步骤 | 命令 |
 |---|---|
 | 生成只读弹窗检查脚本 | `python tools/fluent_bridge/guard.py --print-status-ps` |
 | 原厂仿真 | `python tools/fluent_run.py "$text" --profile my_fluent --mode sim --json` |
-| 操作员确认通过仿真、已初始化、真机模式、板位和吸头后 | `python tools/fluent_run.py "$text" --profile my_fluent --mode real --json` |
+| 仿真通过，已核实授权、初始化、真机模式、板位和吸头 | `python tools/fluent_run.py "$text" --profile my_fluent --mode real --json` |
+
+L2 可处理完整可读的常规弹窗。组件启动点 `OK`，TouchTools 核实剩余支数后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留原吸头计数。`guard.py` 输出 `autonomy_level`，只判定当前快照，不执行点击。操作后 `SystemSW` 消失、换进程或出现 `Error` 一律 `FAILED`。
 
 完整快照、弹窗判定和操作后验收命令见 [PROMPT](PROMPT.md#弹窗与动作后检查)。现有载体入口覆盖单通道 LiHa/FCA。`gwl_fast.py` 输出候选工作单，不会自动接入载体。搬板、回板须走现场已验证的独立方法。这里没有远程执行服务或夹爪指令。
 
-**4. 板已交出，才在星磐主机下单。** 保持一个控制会话。除 `verify-xml` 外，每次命令都会先切换当前会话的工作岛并回读核对。预演不写物料、订单、任务或跳步。`--site` 可指定其他 `*.local.json`。
+**4. 星磐主机，L2 一条命令完成读板。** 先核实实物在 `3-1`、`4-1` 空、机械臂已退出。保持独占会话。除 `verify-xml` 外，每条命令都会选岛并回读。`--site` 可指定其他 `*.local.json`。
+
+```powershell
+python tools/synpan_run.py run --execute --auto-sync --json
+```
+
+只有目标板唯一登记在 `4-1` 且 `3-1` 为空时才改登记，核对 `sync_material.after.occupancy` 后才下单。已在 `3-1` 时直接下单。同步不移动实物。`--auto-sync` 默认关闭。省略 `--execute` 只预演，若需同步，`planned_steps` 首项为 `sync_material`。
 
 | 目的 | 命令 |
 |---|---|
 | 查模式、设备、占位和物料 | `python tools/synpan_run.py status --json` |
-| 实物在 3-1，登记滞后时先预演 | `python tools/synpan_run.py sync-material --target 3-1 --json` |
-| 现场确认后只改登记 | `python tools/synpan_run.py sync-material --target 3-1 --execute --json` |
-| 核对工艺与单任务计划 | `python tools/synpan_run.py run --json` |
-| 获准后创建并启动一个新订单 | `python tools/synpan_run.py run --execute --json` |
-| 卡板，查本次失败步骤 | `python tools/synpan_run.py recover-skip --task-id "$task" --json` |
-| C 类人工确认后，仅跳过刚复核的步骤 | `python tools/synpan_run.py recover-skip --task-id "$task" --step-id "$step" --execute --json` |
+| 单独预演登记，核实后可追加 `--execute` | `python tools/synpan_run.py sync-material --target 3-1 --json` |
+| 预演按需同步和冻结工艺 | `python tools/synpan_run.py run --auto-sync --json` |
+| 只接受已登记在 3-1 的板 | `python tools/synpan_run.py run --execute --json` |
+| L2 唯一已知酶标仪纯解析错误，自动识别步骤并退板 | `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` |
+| 人工恢复前查失败步骤 | `python tools/synpan_run.py recover-skip --task-id "$task" --json` |
+| L3 明确批准后仅跳过指定步骤 | `python tools/synpan_run.py recover-skip --task-id "$task" --step-id "$step" --execute --json` |
 | 离线复核并导出新 CSV | `python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --since-ns "$since" --csv out/recheck.csv --json` |
 
-`status` 要求 `simulation=false`、运行任务和设备数均为零、零预留、两台设备 `free`、物料登记唯一。`run` 还要求目标物料已占 `3-1` 且 `4-1` 为空。同步只改台账，不会移动板。`resourcePosition` 是占位回读依据，现场实物优先。
+下单前须 `simulation=false`、零运行、零预留、两台设备 `free`、物料登记唯一。以 `resourcePosition` 回读占位。结束后核实任务 8、设备空闲、零运行和预留、实物及登记均回 `4-1`。
+
+自动恢复只接受读板仪唯一报错步骤，`stepInfo` 明确是 `FormatException`、`输入字符串的格式不正确` 或 `OVER` 等纯解析错误。无需预演或手抄步骤号。成功只表示退板检查通过，`measurement_verified=false`。最终报告写明异常和退板结果，禁止使用异常读数。
 
 **5. 按证据验收。** 看命令退出码和 JSON 的 `ok`。Fluent 查 `out/fluent_bridge/` 的 `evidence.json`、新增审计和状态序列。星磐执行时在 `out/synpan/` 建独立目录，`cycle-ledger.json` 记录发送进度，`report.json` 记录结果。成功读板另有 `measurement.xml` 和 `measurement.csv`。
 
@@ -91,8 +112,7 @@ $task = $ledger.taskId
 $name = $ledger.taskName
 $since = $ledger.deployed_after_ns
 $xml = Join-Path $dir measurement.xml
-# 仅在 recover-skip 预演后，从输出取 stepId 并对照现场
-$step = Read-Host "预演返回的 stepId"
+# 仅人工恢复时从预演结果取已获批准的 stepId
 ```
 
 时间戳使用原始文件的 UTC 修改时间。复核复制件时保留原时间。独立 `verify-xml` 未给 `--since-ns` 时只做内容校验，没有站点配置时可用 `--deny-sha256` 逐项指定旧哈希。无拒绝清单时输出 `denied_hash_count=0`。

@@ -1,31 +1,33 @@
-# Fluent + Synpan 操作约定
+# Fluent + 星磐有序放权
 
-从仓库根目录运行。先读 [操作提示](PROMPT.md) 和 [闭环 Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md)。只用本机已授权的会话，站点值放 `*.local.json`，记录留在 `out/`。不提交台面、原始 XML、编号、快照或日志。
+**已验证闭环默认 L2。一次实验只要一次总授权，AI 连续完成约定轮次。** 没有授权只做预演。先读 [操作提示](PROMPT.md) 和 [闭环 Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md)，配置见 [README](README.md)。
 
-## 先分级
+## L1 首跑或观察
 
-- **A** 可直接做离线测试、检查日志、生成预览和原厂仿真。星磐在线预演会选岛，使用独占会话。
-- **B** 常规真机动作先确认任务授权、同一工作单和方法已通过原厂仿真。再查三项，① 模式、初始化和现场板位、门、吸头 ② 本机原厂帮助和当前日志无冲突 ③ 弹窗正文完整且目标唯一。现场未确认就停。同步登记也要核实实物位置。
-- **C** 挂头初始化、重置吸头、未知坐标、删除或覆盖原厂配置、卡板跳步，先停并向人确认。只报三行，分别是当前状态、推荐与备选、最坏后果。`--execute` 和红灯参数都不代表人已授权。
+新台面、新方法、新液类从 L1 开始。每步先 dry-run，核对工作单和原厂仿真，真机逐步确认。清水闭环通过一次后可升 L2。
 
-## 常用命令
+## L2 日常闭环
 
-```powershell
-python tools/fluent_run.py --list-profiles
-python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json
-python tools/fluent_bridge/guard.py --print-status-ps
-python tools/fluent_bridge/gwl_fast.py tools/fluent_bridge/transfers.example.json --json
-python tools/synpan_run.py status --json
-python tools/synpan_run.py sync-material --target 3-1 --json
-python tools/synpan_run.py run --json
-python tools/synpan_run.py recover-skip --task-id "$task" --json
-python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --since-ns "$since" --json
-```
+当次实验已获总授权、方法已通过原厂仿真、工艺已冻结、初始台面已核实。每轮自动复核模式、初始化、门、板位、吸头、原厂帮助和日志。实物优先，同一块板只交给一个控制方。
 
-变量取自本地配置、操作员或本次账本，具体见 [README](README.md)。Fluent 和星磐分主机执行，同一块板一次只能有一个控制方。Fluent 显式写 `--dry-run`、`--mode sim` 或 `--mode real`，禁止依赖 profile 默认模式。
+1. Fluent 移液、搬板到 `3-1`。读全弹窗并匹配唯一按钮。组件启动点 `OK`，TouchTools 核实剩余支数后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留吸头计数。
+2. 实物在 `3-1`、`4-1` 空、机械臂已退出，执行 `python tools/synpan_run.py run --execute --auto-sync --json`。自动选岛、按需同步登记、下单、轮询并校验原始 XML。
+3. 唯一读板步骤的 `stepInfo` 明确为纯解析错误（`FormatException`、`输入字符串的格式不正确`、`OVER`）时，用 `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` 退板。报告异常，读数仍未验证。
+4. 核实任务 8、设备 free、零运行和预留、板回 `4-1` 后，Fluent 回板。只有本次 XML 全部 96 孔有效，才离线反算下一轮配方并继续。饱和孔逐一报告。
 
-## 失败与验收
+## L3 四条红线
 
-- 空正文、按钮不唯一或红灯未授权，禁止点击。`guard.py` 只判定，不会接管旧驱动。`SystemSW` 消失、换进程或出现 `Error` 一律 `FAILED`。
-- 星磐超时先读 `cycle-ledger.json`，核对当前任务、占位和现场，禁止重新下单或重复跳步。恢复后需任务 8、设备 free、零预留、板回 `4-1` 且现场确认。恢复成功不能代替读数。
-- 仿真查本次状态和新增 AuditTrail，原始 XML 查任务名、波长、时间、历史哈希和 96/96 Measured。`OVER` 逐孔报告，停止下游计算。缺本次证据只报“已修改未验证”。
+1. 挂头重初始化（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）。
+2. 未确认换满盒就清空吸头计数。`Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 和其他 `fresh DiTis` 确认均拦截。
+3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或未知故障也不得自动跳步。
+4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文读不全时始终禁止点击。
+
+命中即停，只请示三行。
+
+> 当前状态和触发原因<br>
+> 推荐方案与备选方案<br>
+> 最坏后果
+
+`--execute` 不代表人工授权。`guard.py` 只判定，无法拦截旧驱动内部动作。`SystemSW` 退出、换进程或出现 `Error` 一律 `FAILED`。超时查本次账本，禁止重复下单或跳步。缺本次证据只报“已修改未验证”。
+
+两个主机各用本机授权会话。星磐在线预演也会选岛，须独占会话。站点值只放 `*.local.json`，现场数据、编号和证据留在本机 `out/`。

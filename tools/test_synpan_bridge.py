@@ -279,15 +279,21 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(state["registered_site"], "3-1")
         self.assertFalse(self.bridge.sent)
 
-    def test_status_cli(self):
+    def cli(self, *args, ok=True):
         site = self.folder / "site.local.json"
         site.write_text(json.dumps(self.site))
         stdout = io.StringIO()
+        output = ["--out-dir", str(self.out)] if "--execute" in args else []
         with (contextlib.redirect_stdout(stdout), patch.object(c, "HttpBridge", return_value=self.bridge),
               patch.object(synpan_run, "ROOT", self.folder)):
-            rc = synpan_run.main(["--json", "status", "--site", str(site)])
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(stdout.getvalue())["devices"]["reader"], "free")
+            rc = synpan_run.main([*args, "--json", "--site", str(site), *output])
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(rc, 0 if ok else 1, result)
+        self.assertIs(result["ok"], ok, result)
+        return result
+
+    def test_status_cli(self):
+        self.assertEqual(self.cli("status")["devices"]["reader"], "free")
 
     def test_status_fails_closed(self):
         cases = [(c.CELL, {"workCellId": "other"}), (c.SIM, None), (c.SIM, 0), (c.SIM, True),
@@ -335,6 +341,59 @@ class CycleTests(unittest.TestCase):
             return data
         self.bridge.hook = stale
         self.assertFalse(self.command("sync-material", execute=True)["ok"])
+        self.assertEqual(self.bridge.sent, [c.UPDATE])
+
+    def test_auto_sync_cli_preview_and_run(self):
+        self.bridge.plate = "4-1"
+        self.cli("run", ok=False)
+        preview = self.cli("run", "--auto-sync")
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["planned_steps"][:2], ["sync_material", c.ADD])
+        self.assertEqual(preview["sync_material"], {"from": "4-1", "target": "3-1", "change_needed": True})
+        self.assertFalse(self.bridge.writes)
+        self.assertEqual(self.bridge.plate, "4-1")
+        self.assertFalse(self.out.exists())
+
+        result = self.cli("run", "--execute", "--auto-sync")
+        self.assertEqual(self.bridge.sent, [c.UPDATE, c.ADD, c.EXAMINE, c.DEPLOY, c.START])
+        paths = [p for p, _ in self.bridge.calls]
+        self.assertIn(c.SITES, paths[paths.index(c.UPDATE) + 1:paths.index(c.ADD)])
+        self.assertEqual(result["sync_material"]["after"]["occupancy"], {"3-1": "plate", "4-1": None})
+        self.assertEqual(result["task_statuses"], [3, 8])
+        self.assertEqual(result["after"]["registered_site"], "4-1")
+        self.assertEqual(result["measurement"]["measured"], 96)
+        self.assertTrue((self.out / "measurement.xml").is_file())
+        self.assertEqual(json.loads((self.out / "cycle-ledger.json").read_text()), result)
+
+    def test_auto_sync_does_not_change_correct_registration(self):
+        result = self.command(auto_sync=True, execute=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("sync_material", result["planned_steps"])
+        self.assertEqual(self.bridge.sent, [c.ADD, c.EXAMINE, c.DEPLOY, c.START])
+
+    def test_auto_sync_refuses_unknown_occupied_or_unreviewed_input(self):
+        self.bridge.plate = None
+        self.assertFalse(self.command(auto_sync=True)["ok"])
+        self.bridge.plate = "4-1"
+        self.bridge.hook = lambda p, d: [dict(d[0], positionOccupancyStatus="foreign"), d[1]] if p == c.SITES else d
+        self.assertFalse(self.command(auto_sync=True)["ok"])
+        self.bridge.hook = lambda p, d: d
+        self.site["frozen_craft_sha256"] = "0" * 64
+        self.assertFalse(self.command(auto_sync=True, execute=True)["ok"])
+        self.assertFalse(self.bridge.writes)
+
+    def test_auto_sync_refuses_stale_readback_before_order(self):
+        self.bridge.plate = "4-1"
+
+        def stale(path, data):
+            if path == c.UPDATE:
+                self.bridge.plate = "4-1"
+                self.bridge.material["location"] = "input"
+            return data
+
+        self.bridge.hook = stale
+        result = self.cli("run", "--execute", "--auto-sync", ok=False)
+        self.assertEqual(result["sync_material"]["after"]["registered_site"], "4-1")
         self.assertEqual(self.bridge.sent, [c.UPDATE])
 
     def test_preview_and_hash_gate(self):
@@ -437,6 +496,78 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(result["after"]["registered_site"], "4-1")
         self.assertFalse(result["measurement_verified"])
 
+    def test_auto_known_parse_error_cli_returns_plate_only(self):
+        for index, info in enumerate(("FormatException", "输入字符串的格式不正确。",
+                                      "System.FormatException: Input string was not in a correct format.",
+                                      "FormatException: The input string 'OVER' was not in a correct format.",
+                                      "酶标仪读取结果时解析异常：输入字符串的格式不正确。",
+                                      "酶标仪驱动解析失败：输入字符串的格式不正确。", "OVER",
+                                      "System.FormatException: 输入字符串的格式不正确 (OVER)")):
+            with self.subTest(info=info):
+                self.bridge = MockBridge(self.docs)
+                self.out = self.folder / f"recover-{index}"
+                self.bridge.stuck()
+                self.bridge.failed[0]["stepInfo"] = info
+                result = self.cli("recover-skip", "--task-id", "active", "--auto-known-parse-error", "--execute")
+                self.assertEqual(result["autonomy_level"], "L2_AUTO_ALLOW")
+                self.assertTrue(result["parse_markers"])
+                self.assertEqual(result["stepId"], "step")
+                self.assertEqual(self.bridge.writes, [(c.SKIP, {"id": "step"})])
+                self.assertEqual(result["task_statuses"], [3, 8])
+                self.assertEqual(result["after"]["registered_site"], "4-1")
+                self.assertFalse(result["measurement_verified"])
+                self.assertNotIn("measurement", result)
+                self.assertEqual(json.loads((self.out / "report.json").read_text()), result)
+
+    def test_auto_parse_preview_and_manual_execute_without_step(self):
+        self.bridge.stuck()
+        self.bridge.failed[0]["stepInfo"] = "FormatException"
+        preview = self.cli("recover-skip", "--task-id", "active", "--auto-known-parse-error")
+        self.assertEqual(preview["autonomy_level"], "L2_AUTO_ALLOW")
+        self.assertFalse(preview["measurement_verified"])
+        refused = self.cli("recover-skip", "--task-id", "active", "--execute", ok=False)
+        self.assertEqual(refused["autonomy_level"], "L3_HUMAN_REQUIRED")
+        self.assertIn("--step-id", refused["error"])
+        self.assertFalse(self.bridge.writes)
+
+    def test_auto_skip_refuses_hardware_unknown_and_ambiguous_errors(self):
+        self.bridge.stuck()
+        step = dict(self.bridge.failed[0], stepInfo="FormatException")
+        failures = [[dict(step, stepInfo=info)] for info in (
+            "", None, "机械臂运动故障", "未知异常", "Motor overload", "COVER", "OVERHEAT", "OVERREAD",
+            "FormatException: motor jam", "输入字符串的格式不正确。机械臂碰撞", "OVER 读板超时",
+            "FormatException: unexpected second fault")]
+        failures.extend([[], [step, dict(step, stepId="other")],
+                         [step, dict(step, stepId="other", componentStatus="执行失败")],
+                         [dict(step, equipmentId="handler")], [dict(step, equipmentId=None)],
+                         [dict(step, taskId="different")], [dict(step, componentName="机械臂")],
+                         [dict(step, errorMessage="motion fault")], [dict(step, errorInfo="unknown")],
+                         {"rows": [step], "children": [{"items": [dict(step, stepId="other")]}]}])
+        for index, failed in enumerate(failures):
+            with self.subTest(failed=failed):
+                self.out = self.folder / f"refuse-{index}"
+                self.bridge.failed = failed
+                result = self.cli("recover-skip", "--task-id", "active", "--auto-known-parse-error",
+                                  "--execute", ok=False)
+                self.assertEqual(result["autonomy_level"], "L3_HUMAN_REQUIRED")
+                self.assertFalse(result["measurement_verified"])
+                self.assertFalse(self.bridge.writes)
+
+    def test_auto_skip_rechecks_diagnostic_even_for_same_step_id(self):
+        self.bridge.stuck()
+        self.bridge.failed[0]["stepInfo"] = "FormatException"
+
+        def change(path, data):
+            if path == c.LOG:
+                self.bridge.failed[0]["stepInfo"] = "运动故障"
+            return data
+
+        self.bridge.hook = change
+        result = self.command("recover-skip", task_id="active", auto_known_parse_error=True, execute=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["autonomy_level"], "L3_HUMAN_REQUIRED")
+        self.assertFalse(self.bridge.writes)
+
     def test_skip_refuses_wrong_task_step_or_multiple_errors(self):
         self.bridge.stuck()
         self.assertFalse(self.command("recover-skip", task_id="other")["ok"])
@@ -449,7 +580,7 @@ class CycleTests(unittest.TestCase):
         self.bridge.stuck()
         self.site["task_timeout_s"] = 0.01
         self.bridge.hook = lambda p, d: [dict(row, positionOccupancyStatus=None) for row in d] if p == c.SITES else d
-        result = self.command("recover-skip", task_id="active", execute=True)
+        result = self.command("recover-skip", task_id="active", step_id="step", execute=True)
         self.assertFalse(result["ok"])
         self.assertIn("unconfirmed", result["error"])
         self.assertEqual(self.bridge.sent, [c.SKIP])

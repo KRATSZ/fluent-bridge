@@ -176,9 +176,42 @@ def _log_rows(log):
     elif isinstance(log, dict):
         if "componentStatus" in log:
             yield log
-        for key in ("records", "rows", "data", "list", "logs", "steps", "children", "components"):
-            if key in log:
-                yield from _log_rows(log[key])
+        for value in log.values():
+            if isinstance(value, (dict, list)):
+                yield from _log_rows(value)
+
+
+# Match the whole diagnostic. A known token embedded in an unrelated failure is insufficient.
+PARSE_MARKER = re.compile(
+    r"输入字符串的格式不正确|(?<![A-Za-z0-9_])"
+    r"(?:(?i:(?:System\.)?FormatException|Input string was not in a correct format)|OVER)"
+    r"(?![A-Za-z0-9_])")
+PARSE_CONTEXT = re.compile(
+    r"酶标仪|读板仪?|驱动|读取|执行|纯?解析|数值|数据|读数|结果|失败|异常|错误|饱和|抛出|发生|时"
+    r"|plate|reader|driver|reading|read|OD|data|result|value|parse|parsing|error|failed|failure"
+    r"|(?:the )?input string|was not in a correct format"
+    r"""|[\s:：,，.。;；/()（）\[\]'"\-]""", re.I)
+MOTION_FAULT = re.compile(
+    r"机械|硬件|运动|移动|移板|搬板|搬运|电机|夹爪|碰撞|卡板|托盘|超时|限位|急停|复位|传感器"
+    r"|robot|motion|mechanic|hardware|grip|motor|collision|jam|tray|timeout|move|axis|sensor|\barm\b", re.I)
+
+
+def _known_reader_error(step):
+    info = step.get("stepInfo")
+    if not isinstance(info, str) or not PARSE_MARKER.search(info):
+        return False
+    if PARSE_CONTEXT.sub("", PARSE_MARKER.sub("", info)):
+        return False
+    # A component name or a second diagnostic can identify a motion fault even when
+    # stepInfo only contains the driver's exception type.
+    for key, value in step.items():
+        if key.lower().endswith("id"):
+            continue
+        if MOTION_FAULT.search(str(value)):
+            return False
+        if key in ("errorMessage", "errorInfo", "errorMsg", "exception", "fault") and value and value != info:
+            return False
+    return True
 
 
 def snapshot_hash(snapshot):
@@ -363,11 +396,11 @@ class SynpanClient:
         if target:
             require(state["registered_site"] == target, f"verify physical plate and sync to {target}")
 
-    def _sync(self, state, target):
+    def _sync(self, state, target, report):
         self._ready(state)
         require(target in ("3-1", "4-1"), "invalid handoff target")
-        self.report.update(target=target, change_needed=state["registered_site"] != target)
-        if not self.report["change_needed"]:
+        report.update(target=target, change_needed=state["registered_site"] != target)
+        if not report["change_needed"]:
             return
         info = self.slots[target]
         data = self.bridge.post(QUERY, {"id": self.mid, "workCellId": self.cell,
@@ -391,7 +424,7 @@ class SynpanClient:
             self._ready(latest)
             require(latest["occupancy"] == state["occupancy"], "occupancy changed before sync")
             self._send(UPDATE, patch)
-            after = self.report["after"] = self._status()
+            after = report["after"] = self._status()
             self._ready(after, target)  # Display strings can lag behind resourcePosition.
 
     def _order(self, oid):
@@ -557,8 +590,10 @@ class SynpanClient:
                 return
             self._pause(deadline, "no fresh XML since deployment. Refusing older files")
 
-    def _run(self, state):
-        self._ready(state, "3-1")
+    def _run(self, state, auto_sync):
+        needs_sync = (auto_sync and state["registered_site"] == "4-1"
+                      and state["occupancy"]["3-1"] is None)
+        self._ready(state, "4-1" if needs_sync else "3-1")
         xml_reader.digest_list(self.site.get("known_empty_sha256"))
         wave = self.site.get("wavelength_nm", 600)
         require(type(wave) is int and wave > 0, "invalid wavelength_nm")
@@ -573,6 +608,14 @@ class SynpanClient:
         draft = self._draft(ref)
         self.report.update(orderName=draft["orderName"], taskName=draft["tasks"][0]["taskName"],
                            planned_steps=[ADD, EXAMINE, DEPLOY, START])
+        if needs_sync:
+            # Validate the frozen craft and XML settings before the first registration write.
+            # Keep the immediate readback separate from the final plate return in "after".
+            self.report["planned_steps"].insert(0, "sync_material")
+            sync = self.report["sync_material"] = {"from": "4-1"}
+            self._sync(state, "3-1", sync)
+            if self.journal.out:
+                self.journal.record("material_synced")
         if not self.journal.out:
             return
         self._ready(self._status(), "3-1")
@@ -604,7 +647,7 @@ class SynpanClient:
         self._wait_for_return()
         self._measurement(docs, since_ns)
 
-    def _error_step(self, state):
+    def _error_step(self, state, auto_known_parse_error):
         tid = self.report["taskId"]
         require(state["simulation"] is False and _same(state["runningTaskNum"], 1)
                 and _same(_only(state["running_task_ids"], "running task"), tid),
@@ -615,32 +658,50 @@ class SynpanClient:
         require(all(_same(i, tid) for i in state["reservation_task_ids"]), "foreign reservation")
         require(str(self._task()["taskStatus"]) in ("3", "6"), "task not in an active state")
         logs = self.bridge.post(LOG, {"taskId": tid})
-        errors = [r for r in _log_rows(logs) if r.get("componentStatus") == "执行错误"]
+        errors = [r for r in _log_rows(logs) if re.search(
+            r"错误|失败|故障|\b(?:error|failed|failure)\b", str(r["componentStatus"]), re.I)]
         step = _only(errors, "failed step")
+        require(step["componentStatus"] == "执行错误", "unrecognized failure status")
         self._scope(step)
         require(_same(step.get("taskId", tid), tid)
                 and _same(step.get("equipmentId", self.reader), self.reader),
                 "failed step does not belong to selected reader task")
-        return _field(step, "stepId")
+        if auto_known_parse_error:
+            require(_same(step.get("equipmentId"), self.reader) and _known_reader_error(step),
+                    "not a confirmed reader-only parse error. L3 human review required")
+        return _field(step, "stepId"), step.get("stepInfo") if auto_known_parse_error else None
 
-    def _recover(self, state, task_id, step_id):
+    def _recover(self, state, task_id, step_id, auto_known_parse_error):
         self.report["taskId"] = _field({"task_id": task_id}, "task_id")
-        step = self.report["stepId"] = self._error_step(state)
+        step, info = self._error_step(state, auto_known_parse_error)
+        self.report["stepId"] = step
         require(step_id is None or _same(step_id, step), "step changed since preview")
-        self.report["measurement_verified"] = False
+        if auto_known_parse_error:
+            self.report.update(autonomy_level="L2_AUTO_ALLOW", recovery_reason="known_reader_parse_error",
+                               parse_markers=list(dict.fromkeys(PARSE_MARKER.findall(info))))
         if self.journal.out:
-            require(_same(self._error_step(self._status()), step), "failed step changed")
+            require(auto_known_parse_error or step_id is not None,
+                    "manual recovery requires L3 approval and --step-id from the preview")
+            latest, latest_info = self._error_step(self._status(), auto_known_parse_error)
+            require(_same(latest, step) and latest_info == info, "failed step or diagnostic changed")
             self._send(SKIP, {"id": step})
             self._wait_for_return()
 
-    def command(self, name, *, execute=False, target="3-1", task_id=None, step_id=None, out_dir=None):
+    def command(self, name, *, execute=False, target="3-1", task_id=None, step_id=None, out_dir=None,
+                auto_sync=False, auto_known_parse_error=False):
         require(name in ("status", "sync-material", "run", "recover-skip"), "unknown command")
         require(type(execute) is bool and not (execute and name == "status"), "invalid execute flag")
+        require(type(auto_sync) is bool and (not auto_sync or name == "run"), "invalid auto_sync flag")
+        require(type(auto_known_parse_error) is bool and (not auto_known_parse_error or name == "recover-skip"),
+                "invalid auto_known_parse_error flag")
         if execute and out_dir is None:
             out_dir = ROOT / "out" / "synpan" / (datetime.now().strftime("%Y%m%d-%H%M%S-")
                                                   + uuid.uuid4().hex[:8])
         self.journal = _Journal(name, out_dir if execute else None)
         self.report = self.journal.report
+        if name == "recover-skip":
+            self.report.update(autonomy_level="L3_HUMAN_REQUIRED", measurement_verified=False,
+                               auto_known_parse_error=auto_known_parse_error)
         try:
             self.bridge.post(SELECT, {"currentCellId": self.cell})
             state = self._status()
@@ -649,14 +710,16 @@ class SynpanClient:
                 return self.journal.finish(not state["blockers"])
             self.report["before"] = state
             if name == "sync-material":
-                self._sync(state, target)
+                self._sync(state, target, self.report)
             elif name == "run":
-                self._run(state)
+                self._run(state, auto_sync)
             else:
-                self._recover(state, task_id, step_id)
+                self._recover(state, task_id, step_id, auto_known_parse_error)
             return self.journal.finish(True)
         except Exception as exc:
             self.report["error"] = str(exc)
+            if name == "recover-skip":
+                self.report["autonomy_level"] = "L3_HUMAN_REQUIRED"
             if isinstance(exc, xml_reader.MeasurementError):
                 self.report.update(over_wells=exc.over_wells, measured=exc.measured)
             self.journal.finish(False)

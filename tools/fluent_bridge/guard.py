@@ -9,6 +9,9 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
+L1 = "L1_OBSERVE"
+L2 = "L2_AUTO_ALLOW"
+L3 = "L3_HUMAN_REQUIRED"
 RED = {
     "VX_APPFR_010_006": r"VX_APPFR_010_006",
     "FCA_DEVAX_001_075": r"FCA_DEVAX_001_075",
@@ -17,7 +20,17 @@ RED = {
     "fresh DiTis": r"\bfresh\s*ditis?\b",
     "Delete": r"\bdelet(?:e|ing|ion)|删除",
     "Overwrite": r"\bover[\s-]*writ|覆盖",
+    "firmware": r"\bfirmware\b|固件",
+    "factory reset": r"\bfactory[\s-]*reset\b|恢复出厂",
+    "unknown coordinates": r"\b(?:unknown|uncalibrated)\s+coordinates?\b|(?:未知|未标定)坐标",
 }
+STORED_DITI = re.compile(
+    r"\b(?:(?:start|run|continue|proceed)\s+with|use|keep|retain|reuse|preserve)\s+"
+    r"(?:the\s+)?stored\s+diti\s+positions?\b|(?:沿用|保留|使用)已(?:保存|存储)的?吸头位置", re.I)
+# Only the explanation of the *No* branch is harmless when selecting Yes.
+FRESH_ON_NO = re.compile(
+    r"""\bno\b['"’”]?\s*(?:[=:→]|->|for|(?:if\s+you\s+want\s+)?(?:to\s+)?"""
+    r"(?:(?:run|start)\s+with|use|load))\s*fresh\s*ditis?\b", re.I)
 FATAL = re.compile(r"\b(?:NullReferenceException|Unhandled Exception|VX_APPSM_001_002)\b", re.I)
 
 
@@ -96,21 +109,34 @@ def _readable(dialog):
     if not isinstance(body, str) or dialog.get("body_complete", True) is not True:
         return False
     text = _normalize(body)
+    if "\ufffd" in text or "\x00" in text:
+        return False
     for chrome in [dialog.get("title"), *dialog.get("buttons", [])]:
         if isinstance(chrome, str) and chrome.strip():
             text = re.sub(r"(?im)^\s*" + re.escape(chrome.strip()) + r"\s*$", "", text)
     text = re.sub(r"(?i)this dialog closes automatically in (?:\{\d+\}|\d+) seconds\.?"
                   r"|\b(?:id\s*:\s*)?[a-z]+_[a-z0-9]+_\d{3}_\d{3}\b"
                   r"|\b_?(?:yes|no|ok|cancel|retry|mute|login|do not show again)\b", "", text)
-    return len(re.findall(r"[^\W\d_]", text)) >= 4 and not text.rstrip().endswith(("...", "…"))
+    text = text.strip()
+    return (len(re.findall(r"[^\W\d_]", text)) >= 4 and not text.endswith("...")
+            and text.strip("[]()<> ").casefold() not in {"unreadable", "unavailable", "无法读取", "正文不可读"})
 
 
 def detect_red_triggers(dialog, button=""):
-    text = "\n".join([str(dialog.get("title", "")), str(dialog.get("body_text", "")),
-                      str(dialog.get("error_ids", [])), button])
-    text = _normalize(text)
+    action = _normalize(button).lstrip("_&").casefold()
+    body = _normalize(str(dialog.get("body_text", "")))
+    context = _normalize("\n".join([str(dialog.get("title", "")), str(dialog.get("error_ids", []))]))
+    stored = (re.search(r"\bVX_APPFR_011_003\b", context + "\n" + body, re.I)
+              or STORED_DITI.search(body))
+    if stored and action == "yes":
+        body = FRESH_ON_NO.sub("", body)
+    text = "\n".join([context, body, action])
     reasons = [label for label, pattern in RED.items() if re.search(pattern, text, re.I)]
-    if re.fullmatch(r"_?(?:initiali[sz]e|初始化)", button.strip(), re.I):
+    if stored and action == "no":
+        reasons.append("discard stored DiTi positions")
+    if action in ("reset", "重置"):
+        reasons.append("Reset")
+    if action in ("initialize", "initialise", "初始化"):
         reasons.append("Initialize")
     return reasons
 
@@ -118,8 +144,8 @@ def detect_red_triggers(dialog, button=""):
 def evaluate_click_policy(snapshot, button, dialog_title=None, expect_text=None,
                           allow_red_action=False, reason=""):
     """Policy only. An ALLOW response does not perform a click."""
-    def blocked(code):
-        return {"decision": "BLOCKED", "code": code}
+    def blocked(code, level=L1):
+        return {"decision": "BLOCKED", "code": code, "autonomy_level": level}
 
     if snapshot.get("systemsw_running") is not True:
         return blocked("SYSTEMSW_NOT_RUNNING")
@@ -138,14 +164,15 @@ def evaluate_click_policy(snapshot, button, dialog_title=None, expect_text=None,
     if not isinstance(buttons, list) or not button.strip() or buttons.count(button) != 1:
         return blocked("BUTTON_MISSING_OR_AMBIGUOUS")
     if not _readable(dialog):
-        return blocked("UNREADABLE_DIALOG_BODY")
+        return blocked("UNREADABLE_DIALOG_BODY", L3)
     if expect_text and expect_text.casefold() not in dialog["body_text"].casefold():
         return blocked("EXPECT_TEXT_MISMATCH")
     red = detect_red_triggers(dialog, button)
     if red and not (allow_red_action is True and isinstance(reason, str) and reason.strip()):
-        return {"decision": "RED_ACTION_BLOCKED", "code": "RED_GATE_REQUIRED", "red_reasons": red}
+        return {"decision": "RED_ACTION_BLOCKED", "code": "RED_GATE_REQUIRED",
+                "autonomy_level": L3, "red_reasons": red}
     return {"decision": "ALLOW", "code": "OK", "button": button, "red_reasons": red,
-            "reason": reason.strip() if red else None}
+            "autonomy_level": L3 if red else L2, "reason": reason.strip() if red else None}
 
 
 def assess_post_action(before, after):
@@ -164,7 +191,8 @@ def assess_post_action(before, after):
         for d in dialogs:
             if re.search(r"\berror\b|错误", str(d.get("title", "")), re.I) or FATAL.search(str(d)):
                 issues.append("Error dialog or fatal exception")
-    return {"status": "FAILED" if issues else "OK", "issues": issues}
+    return {"status": "FAILED" if issues else "OK", "issues": issues,
+            "autonomy_level": L3 if issues else L2}
 
 
 def verify_milestone_claim(before, after, sim_passed=False, xml_verified=False):
@@ -175,6 +203,7 @@ def verify_milestone_claim(before, after, sim_passed=False, xml_verified=False):
     elif sim_passed is True or xml_verified is True:
         verdict = "VERIFIED"
     return {"verdict": verdict, "can_claim_verified": verdict == "VERIFIED",
+            "autonomy_level": L1 if verdict == "MODIFIED_UNVERIFIED" else post["autonomy_level"],
             "reasons": post["issues"]}
 
 
@@ -233,7 +262,7 @@ def main(argv=None):
     p.add_argument("--snapshot", "--before", type=Path, help="initial PowerShell JSON snapshot")
     p.add_argument("--dialog-title")
     p.add_argument("--expect-text")
-    p.add_argument("--allow-red-action", action="store_true", help="only after explicit Tier C approval")
+    p.add_argument("--allow-red-action", action="store_true", help="only after explicit L3 approval")
     p.add_argument("--reason")
     proof = p.add_mutually_exclusive_group()
     proof.add_argument("--sim-evidence", type=Path, help="current drive.ps1 evidence.json")
@@ -267,7 +296,7 @@ def main(argv=None):
                                            args.allow_red_action, args.reason or "")
             ok = result["decision"] == "ALLOW"
     except (OSError, TypeError, ValueError) as exc:
-        result, ok = {"error": str(exc)}, False
+        result, ok = {"error": str(exc), "autonomy_level": L3}, False
     print(json.dumps(result, ensure_ascii=False))
     return 0 if ok else 1
 

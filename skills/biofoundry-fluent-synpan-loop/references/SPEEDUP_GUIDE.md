@@ -1,14 +1,20 @@
 # 提速指南
 
-先保留 [分级与验收条件](../SKILL.md)。速度看本次账本和审计的时间差。工作单统计是估算，只有仿真和实机回执才能说明实际通道调度与用时。
+**L2 用一次总授权连续完成已验证闭环。** 方法已过原厂仿真、工艺已冻结、初始台面已核实后，每轮自动复核状态。新台面、新方法或新液类按 L1 逐步预演和确认，跑通一次清水闭环再升 L2。遇 [L3 四条红线](../SKILL.md#先分级) 停下三行请示。速度看本次账本和审计时间，工作单统计只是估算。
 
 ## 减少跨主机往返
 
 在各自本机运行。从 Fluent 主机用 `python tools/fluent_bridge/guard.py --print-status-ps` 生成一次只读脚本。每个关键动作前后重新采集快照，不复用旧弹窗。仪器健康且操作者允许时，可在轮次之间保持 FluentControl 打开。仿真可能改变运行工作区的计数，真机前重新核对实物。
 
-星磐主机运行 `python tools/synpan_run.py status --json`。每次在线命令先选择工作岛并核对回读，单份仓库内的 CLI 串行运行。不要跨多个副本共享同一个登录会话。无需把订单快照、完整日志和录像经终端传来传去。视频保留原片，复核时按需取关键帧。
+实物已交到 `3-1`、`4-1` 为空、机械臂已退出后，在星磐主机运行一条命令。
 
-同步时只在实物位置已核实且登记不同的情况下执行。用 `resourcePosition` 的实际物料占用回读，显示名延迟无需重复写。`run` 发现登记不符会停止，不会自动改位置。默认每 0.5 秒读一次新任务，`poll_interval_s`、`http_timeout_s`、`task_timeout_s`、`xml_timeout_s` 在本地配置调整。缩短轮询不能解决设备卡住或回执不明。
+```powershell
+python tools/synpan_run.py run --execute --auto-sync --json
+```
+
+命令已包含选岛和状态检查，不必另跑 `status`。仅在目标物料登记在 `4-1` 且 `3-1` 空时，同步登记到 `3-1` 并回读 `resourcePosition`，再下单、轮询和校验本次原始 XML。显示名滞后无需重写。省略 `--execute` 可在 `planned_steps` 查 `sync_material`。`--auto-sync` 默认关闭，未启用时仍要求已登记在 `3-1`。
+
+每个登录会话只用一个控制方。默认每 0.5 秒轮询一次，可在本地调整 `poll_interval_s`、`http_timeout_s`、`task_timeout_s`、`xml_timeout_s`。超时不要重发。唯一读板步骤发生已知纯解析异常时，按 [L2 退板流程](PITFALLS_AND_RECOVERY.md#l2-已知纯解析异常) 执行 `recover-skip --task-id "$task" --auto-known-parse-error --execute`。跳步不产生有效读数。
 
 ## 冻结工艺
 
@@ -20,7 +26,7 @@ python -c "import sys,pathlib; sys.path.insert(0,'tools'); from synpan_bridge.cl
 
 只规范化 `craftVersion`、`id`、`name`、`nodeData`、`res1`、`version`。其中 `nodeData` 和 `res1` 若为 JSON 字符串会先解码。按键排序、无额外空格、UTF-8 编码后取 SHA-256。六键外的字段未受该摘要保护，必须单独审阅原工艺和本次站点映射。将确认值填入 `site.local.json` 的 `frozen_craft_sha256`。若不匹配，查版本和改动，不自动接受新值。
 
-运行 `python tools/synpan_run.py run --json` 预演。执行版在回环内读取参考订单，构造干净的新订单和唯一任务，按 `add(2) → examine(3) → task/deployOrder → task/start` 发送。如果部署后已经运行，无需再次启动。仅当任务启动接口明确不支持，且任务回读仍待启动时，才改用 `order/order/start`。业务拒绝或超时都要停。
+用 `python tools/synpan_run.py run --auto-sync --json` 预演。执行时先核对参考工艺，再按需同步。用新订单和唯一任务按 `add(2) → examine(3) → task/deployOrder → task/start` 发送。如果部署后已经运行，无需再次启动。仅当任务启动接口明确不支持，且任务回读仍待启动时，才改用 `order/order/start`。业务拒绝或超时都要停。
 
 ## 省吸头与机械时间
 

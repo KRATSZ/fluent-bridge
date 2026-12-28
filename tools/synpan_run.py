@@ -52,10 +52,14 @@ def parser():
     command("status", "Select the workcell and inspect readiness and handoff occupancy")
     sync = command("sync-material", "Preview a registration change. Does not move the plate", True)
     sync.add_argument("--target", default="3-1", choices=("3-1", "4-1"))
-    command("run", "Check the frozen order and preview one new task", True)
-    recover = command("recover-skip", "Preview a stuck reader step. Tier C approval before --execute", True)
+    run = command("run", "Check the frozen order and preview one new task", True)
+    run.add_argument("--auto-sync", action="store_true",
+                     help="sync registration from 4-1 only if the physical plate is already at 3-1")
+    recover = command("recover-skip", "Check one failed reader step and verify the plate return", True)
     recover.add_argument("--task-id", required=True, help="exact active task ID")
-    recover.add_argument("--step-id", help="require the same failed step as the preview")
+    recover.add_argument("--step-id", help="exact step approved after L3 review for manual recovery")
+    recover.add_argument("--auto-known-parse-error", action="store_true",
+                         help="L2 only for a unique, known reader parsing error. Never validates the reading")
     verify = command("verify-xml", "Validate one local XML file. No HTTP or workcell selection")
     verify.add_argument("xml", type=Path)
     verify.add_argument("--task-name", required=True)

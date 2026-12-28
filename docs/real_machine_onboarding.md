@@ -87,7 +87,7 @@ python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] �
 python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --mode sim --json
 ```
 
-先按 [弹窗与动作后检查](../PROMPT.md#弹窗与动作后检查) 采集快照。确认本站允许示例体积，且同一方法和工作单已通过本次原厂仿真。按 [B 类门禁](../AGENTS.md) 逐项核实。
+先按 [弹窗与动作后检查](../PROMPT.md#弹窗与动作后检查) 采集快照。确认本站允许示例体积，且同一方法和工作单已通过本次原厂仿真。按 [L1 首跑约定](../AGENTS.md) 逐项核实，清水闭环通过一次后可升 L2。
 
 - 源/目标耗材实例名与台面一致；体积、孔位、通道数正确。
 - 源槽/源板有足够液体，目标孔不会溢出。

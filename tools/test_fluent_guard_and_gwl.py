@@ -18,6 +18,46 @@ def snapshot(body="The carrier method is ready. Continue?", **dialog):
 
 
 class GuardTests(unittest.TestCase):
+    def test_stored_diti_decision_depends_on_the_button(self):
+        question = "Start run with stored DiTi positions? Select No if you want to run with fresh DiTis."
+        for dialog in (dict(body=question, error_ids=["VX_APPFR_011_003"]),
+                       dict(body=question), dict(body="Use stored DiTi positions?"),
+                       dict(body="Continue with stored DiTi positions?"),
+                       dict(body="Use stored DiTi positions? No = fresh DiTis."),
+                       dict(body="Start with stored DiTi positions? Press No to start with fresh DiTis."),
+                       dict(body="Keep the current positions?", title="VX_APPFR_011_003")):
+            with self.subTest(dialog=dialog):
+                state = snapshot(buttons=["Yes", "No"], **dialog)
+                keep = guard.evaluate_click_policy(state, "Yes")
+                self.assertEqual((keep["decision"], keep["autonomy_level"], keep["red_reasons"]),
+                                 ("ALLOW", "L2_AUTO_ALLOW", []))
+                reset = guard.evaluate_click_policy(state, "No")
+                self.assertEqual((reset["decision"], reset["autonomy_level"]),
+                                 ("RED_ACTION_BLOCKED", "L3_HUMAN_REQUIRED"))
+
+    def test_stored_diti_exception_cannot_mask_another_red_action(self):
+        body = "Start run with stored DiTi positions? Select No if you want to run with fresh DiTis."
+        for warning in ("Reset all", "re-initialize", "Delete", "Overwrite", "firmware", "factory reset",
+                        "VX_APPFR_010_006", "FCA_DEVAX_001_075", "Yes will use fresh DiTis."):
+            state = snapshot(body + "\n" + warning, error_ids=["VX_APPFR_011_003"], buttons=["Yes"])
+            with self.subTest(warning=warning):
+                self.assertEqual(guard.evaluate_click_policy(state, "Yes")["decision"], "RED_ACTION_BLOCKED")
+        for button in ("Reset all", "Reset", "_Reset"):
+            state = snapshot(buttons=[button])
+            decision = guard.evaluate_click_policy(state, button)
+            self.assertEqual((decision["decision"], decision["autonomy_level"]),
+                             ("RED_ACTION_BLOCKED", "L3_HUMAN_REQUIRED"))
+        other = snapshot("Start with fresh DiTis?", buttons=["Yes"])
+        self.assertEqual(guard.evaluate_click_policy(other, "Yes")["decision"], "RED_ACTION_BLOCKED")
+
+    def test_stored_diti_id_cannot_override_unreadable_body(self):
+        for body in ("", "ID: VX_APPFR_011_003", "Start run with stored DiTi positions...",
+                     "[Unreadable]", "Start run with stored DiTi positions?\ufffd"):
+            state = snapshot(body, error_ids=["VX_APPFR_011_003"], buttons=["Yes"])
+            result = guard.evaluate_click_policy(state, "Yes", allow_red_action=True, reason="reviewed")
+            self.assertEqual((result["code"], result["autonomy_level"]),
+                             ("UNREADABLE_DIALOG_BODY", "L3_HUMAN_REQUIRED"))
+
     def test_no_dialog_or_no_substantive_body(self):
         frames = [dict(snapshot(), systemsw_running=False), dict(snapshot(), dialogs=[]),
                   dict(snapshot(), dialogs=snapshot()["dialogs"] * 2),
@@ -31,7 +71,8 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(result["decision"], "BLOCKED")
 
     def test_exact_button_and_optional_guards(self):
-        self.assertEqual(guard.evaluate_click_policy(snapshot(), "OK", "Confirm", "method")["decision"], "ALLOW")
+        result = guard.evaluate_click_policy(snapshot(), "OK", "Confirm", "method")
+        self.assertEqual((result["decision"], result["autonomy_level"]), ("ALLOW", "L2_AUTO_ALLOW"))
         for args in [("Ok",), ("OK", "different"), ("OK", "Confirm", "other")]:
             self.assertEqual(guard.evaluate_click_policy(snapshot(), *args)["decision"], "BLOCKED")
 
@@ -56,6 +97,7 @@ class GuardTests(unittest.TestCase):
                       dict(systemsw_running=True)]:
             verdict = guard.verify_milestone_claim(snapshot(), after, True, True)
             self.assertEqual(verdict["verdict"], "FAILED")
+            self.assertEqual(verdict["autonomy_level"], "L3_HUMAN_REQUIRED")
             self.assertFalse(verdict["can_claim_verified"])
 
     def test_need_evidence(self):
