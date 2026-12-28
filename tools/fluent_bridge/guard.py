@@ -1,0 +1,278 @@
+"""Read-only FluentControl UIA snapshot generator and offline action/evidence policy."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+RED = {
+    "VX_APPFR_010_006": r"VX_APPFR_010_006",
+    "FCA_DEVAX_001_075": r"FCA_DEVAX_001_075",
+    "re-initialize": r"\bre[\s‐‑–—-]*initiali[sz]|重新初始化",
+    "Reset all": r"\breset\s*all\b|全部重置|重置全部",
+    "fresh DiTis": r"\bfresh\s*ditis?\b",
+    "Delete": r"\bdelet(?:e|ing|ion)|删除",
+    "Overwrite": r"\bover[\s-]*writ|覆盖",
+}
+FATAL = re.compile(r"\b(?:NullReferenceException|Unhandled Exception|VX_APPSM_001_002)\b", re.I)
+
+
+def build_status_ps():
+    """Emit ASCII PowerShell 5.1. Never attach to the runtime, press a key or invoke a control."""
+    return r"""$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$processes = @(Get-Process -Name SystemSW -ErrorAction SilentlyContinue)
+$ids = @($processes | ForEach-Object { $_.Id })
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$children = [System.Windows.Automation.TreeScope]::Children
+$descendants = [System.Windows.Automation.TreeScope]::Descendants
+$all = [System.Windows.Automation.Condition]::TrueCondition
+$windows = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Window)
+$dialogs = @()
+$mode = $null
+$main = $null
+foreach ($top in $root.FindAll($children, $all)) {
+    if ($ids -notcontains $top.Current.ProcessId) { continue }
+    $candidates = @($top) + @($top.FindAll($descendants, $windows))
+    foreach ($win in $candidates) {
+        $title = $win.Current.Name
+        if ($win -eq $top -and $title -eq 'FluentControl') {
+            $main = $title
+            $filter = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'InstrumentStatusLbl')
+            $label = $win.FindFirst($descendants, $filter)
+            if ($label) { $mode = $label.Current.Name }
+            continue
+        }
+        $parts = @()
+        $buttons = @()
+        $complete = $true
+        foreach ($element in $win.FindAll($descendants, $all)) {
+            $info = $element.Current
+            if ($info.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+                if ($info.IsEnabled) { $buttons += $info.Name }
+                continue
+            }
+            if ($info.IsPassword) { $complete = $false; continue }
+            if ($info.ControlType.ProgrammaticName -notmatch '\.(Text|Edit|Document|Custom)$') { continue }
+            try {
+                $pattern = $null
+                if ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+                    $parts += $pattern.DocumentRange.GetText(-1)
+                }
+                if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                    $parts += $pattern.Current.Value
+                }
+                $parts += $info.Name
+            } catch { $complete = $false }
+        }
+        $body = (@($parts | Where-Object { $_ } | Select-Object -Unique) -join [Environment]::NewLine)
+        $dialogs += [pscustomobject]@{
+            title = $title; body_text = $body; buttons = $buttons; body_complete = $complete
+        }
+    }
+}
+[pscustomobject]@{
+    captured_at = [DateTime]::UtcNow.ToString('o')
+    systemsw_running = ($ids.Count -gt 0); systemsw_pids = $ids
+    main_window_title = $main; instrument_mode_ui = $mode; dialogs = $dialogs
+} | ConvertTo-Json -Depth 6 -Compress
+"""
+
+
+def _normalize(value):
+    text = unicodedata.normalize("NFKC", value)
+    return re.sub(r"[\u200b-\u200f\ufeff]", "", text).strip()
+
+
+def _readable(dialog):
+    body = dialog.get("body_text")
+    if not isinstance(body, str) or dialog.get("body_complete", True) is not True:
+        return False
+    text = _normalize(body)
+    for chrome in [dialog.get("title"), *dialog.get("buttons", [])]:
+        if isinstance(chrome, str) and chrome.strip():
+            text = re.sub(r"(?im)^\s*" + re.escape(chrome.strip()) + r"\s*$", "", text)
+    text = re.sub(r"(?i)this dialog closes automatically in (?:\{\d+\}|\d+) seconds\.?"
+                  r"|\b(?:id\s*:\s*)?[a-z]+_[a-z0-9]+_\d{3}_\d{3}\b"
+                  r"|\b_?(?:yes|no|ok|cancel|retry|mute|login|do not show again)\b", "", text)
+    return len(re.findall(r"[^\W\d_]", text)) >= 4 and not text.rstrip().endswith(("...", "…"))
+
+
+def detect_red_triggers(dialog, button=""):
+    text = "\n".join([str(dialog.get("title", "")), str(dialog.get("body_text", "")),
+                      str(dialog.get("error_ids", [])), button])
+    text = _normalize(text)
+    reasons = [label for label, pattern in RED.items() if re.search(pattern, text, re.I)]
+    if re.fullmatch(r"_?(?:initiali[sz]e|初始化)", button.strip(), re.I):
+        reasons.append("Initialize")
+    return reasons
+
+
+def evaluate_click_policy(snapshot, button, dialog_title=None, expect_text=None,
+                          allow_red_action=False, reason=""):
+    """Policy only. An ALLOW response does not perform a click."""
+    def blocked(code):
+        return {"decision": "BLOCKED", "code": code}
+
+    if snapshot.get("systemsw_running") is not True:
+        return blocked("SYSTEMSW_NOT_RUNNING")
+    if "main_window_title" in snapshot and not snapshot["main_window_title"]:
+        return blocked("MAIN_WINDOW_MISSING")
+    if len(snapshot.get("systemsw_pids") or []) > 1:
+        return blocked("MULTIPLE_PROCESSES")
+    dialogs = snapshot.get("dialogs")
+    if not isinstance(dialogs, list) or not all(isinstance(d, dict) for d in dialogs):
+        return blocked("INVALID_SNAPSHOT")
+    candidates = [d for d in dialogs if dialog_title is None or d.get("title") == dialog_title]
+    if len(candidates) != 1:
+        return blocked("AMBIGUOUS_DIALOGS" if candidates else "NO_MATCHING_DIALOG")
+    dialog = candidates[0]
+    buttons = dialog.get("buttons")
+    if not isinstance(buttons, list) or not button.strip() or buttons.count(button) != 1:
+        return blocked("BUTTON_MISSING_OR_AMBIGUOUS")
+    if not _readable(dialog):
+        return blocked("UNREADABLE_DIALOG_BODY")
+    if expect_text and expect_text.casefold() not in dialog["body_text"].casefold():
+        return blocked("EXPECT_TEXT_MISMATCH")
+    red = detect_red_triggers(dialog, button)
+    if red and not (allow_red_action is True and isinstance(reason, str) and reason.strip()):
+        return {"decision": "RED_ACTION_BLOCKED", "code": "RED_GATE_REQUIRED", "red_reasons": red}
+    return {"decision": "ALLOW", "code": "OK", "button": button, "red_reasons": red,
+            "reason": reason.strip() if red else None}
+
+
+def assess_post_action(before, after):
+    issues = []
+    if before.get("systemsw_running") is not True or after.get("systemsw_running") is not True:
+        issues.append("SystemSW absent or unconfirmed")
+    if "main_window_title" in after and not after["main_window_title"]:
+        issues.append("FluentControl main window not found")
+    pids = before.get("systemsw_pids")
+    if pids and (len(pids) != 1 or pids != after.get("systemsw_pids")):
+        issues.append("SystemSW process changed")
+    dialogs = after.get("dialogs")
+    if not isinstance(dialogs, list) or not all(isinstance(d, dict) for d in dialogs):
+        issues.append("dialog status unknown")
+    else:
+        for d in dialogs:
+            if re.search(r"\berror\b|错误", str(d.get("title", "")), re.I) or FATAL.search(str(d)):
+                issues.append("Error dialog or fatal exception")
+    return {"status": "FAILED" if issues else "OK", "issues": issues}
+
+
+def verify_milestone_claim(before, after, sim_passed=False, xml_verified=False):
+    post = assess_post_action(before, after)
+    verdict = "MODIFIED_UNVERIFIED"
+    if post["issues"]:
+        verdict = "FAILED"
+    elif sim_passed is True or xml_verified is True:
+        verdict = "VERIFIED"
+    return {"verdict": verdict, "can_claim_verified": verdict == "VERIFIED",
+            "reasons": post["issues"]}
+
+
+def _read(path):
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError("expected JSON object")
+    return value
+
+
+def _simulation(evidence):
+    states = [s.get("state") for s in evidence.get("states", []) if isinstance(s, dict)]
+    lines = "\n".join(evidence.get("audit_new_lines", []))
+    return (evidence.get("ok") is True and evidence.get("mode_expected") == "sim"
+            and "Simulated" in str(evidence.get("instrument_mode_ui"))
+            and evidence.get("run_clicked") is True and evidence.get("run_finished") is True
+            and evidence.get("run_finished_with_warnings") is False
+            and evidence.get("final_state") == "RunModeRunFinished"
+            and states[:1] == ["EditMode"] and "RunModeRunFinished" in states and states[-1] == "EditMode"
+            and "LoadWorklist" in lines and "Run finished successfully." in lines
+            and not re.search(r"\b(Error|Fatal)\b", lines, re.I))
+
+
+def _current_proof(before, after, at):
+    # Real UIA snapshots carry UTC timestamps. Compare in the Fluent host's local
+    # time zone when drive.ps1 emits an unspecified offset.
+    if not before.get("captured_at") or not after.get("captured_at") or not at:
+        return False
+
+    def parse(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+    return parse(before["captured_at"]) <= at <= parse(after["captured_at"])
+
+
+def _measurement(report):
+    result = report.get("measurement")
+    fresh = (report.get("freshness_checked") is True or
+             (report.get("command") == "run" and report.get("dry_run") is False
+              and report.get("task_statuses", [])[-1:] in ([8], ["8"])))
+    stamp, since = report.get("xml_mtime_ns"), report.get("deployed_after_ns")
+    return (report.get("ok") is True and fresh and isinstance(result, dict)
+            and type(stamp) is int and type(since) is int and 0 < since <= stamp
+            and result.get("measured") == 96 and result.get("over_wells") == []
+            and result.get("cycles") == 1 and result.get("mode") == "Absorbance"
+            and bool(result.get("taskName")) and bool(result.get("wavelength_nm"))
+            and bool(re.fullmatch("[0-9a-f]{64}", str(result.get("xml_sha256")))))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--print-status-ps", action="store_true", help="print a read-only PowerShell 5.1 script")
+    action.add_argument("--button", help="evaluate this exact enabled button, without clicking")
+    action.add_argument("--after", type=Path, help="post-action JSON snapshot for milestone assessment")
+    p.add_argument("--snapshot", "--before", type=Path, help="initial PowerShell JSON snapshot")
+    p.add_argument("--dialog-title")
+    p.add_argument("--expect-text")
+    p.add_argument("--allow-red-action", action="store_true", help="only after explicit Tier C approval")
+    p.add_argument("--reason")
+    proof = p.add_mutually_exclusive_group()
+    proof.add_argument("--sim-evidence", type=Path, help="current drive.ps1 evidence.json")
+    proof.add_argument("--xml-report", type=Path, help="current run or freshness-checked verify-xml JSON")
+    args = p.parse_args(argv)
+    if args.print_status_ps:
+        print(build_status_ps())
+        return 0
+    if not args.snapshot:
+        p.error("--snapshot is required")
+    try:
+        before = _read(args.snapshot)
+        if args.after:
+            after = _read(args.after)
+            result = verify_milestone_claim(before, after)
+            if result["verdict"] != "FAILED":
+                sim = xml = False
+                if args.sim_evidence:
+                    evidence = _read(args.sim_evidence)
+                    if _simulation(evidence) and evidence.get("ended_at"):
+                        ended = datetime.fromisoformat(evidence["ended_at"].replace("Z", "+00:00"))
+                        sim = _current_proof(before, after, ended.timestamp())
+                elif args.xml_report:
+                    report = _read(args.xml_report)
+                    xml = _measurement(report) and _current_proof(
+                        before, after, report["xml_mtime_ns"] / 1e9)
+                result = verify_milestone_claim(before, after, sim, xml)
+            ok = result["can_claim_verified"]
+        else:
+            result = evaluate_click_policy(before, args.button, args.dialog_title, args.expect_text,
+                                           args.allow_red_action, args.reason or "")
+            ok = result["decision"] == "ALLOW"
+    except (OSError, TypeError, ValueError) as exc:
+        result, ok = {"error": str(exc)}, False
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

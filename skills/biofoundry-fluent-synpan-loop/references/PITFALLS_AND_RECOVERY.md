@@ -1,18 +1,43 @@
-# Field Pitfalls & Recovery Playbook (FluentControl + Synpan)
+# 故障与恢复
 
-Real-world failure modes observed on a Tecan Fluent + Synpan + Infinite 200 PRO workcell, with verified root causes and fixes.
+## 星磐卡板
 
-| # | Symptom | Root Cause | Fix / Prevention |
-|---|---|---|---|
-| 1 | `FCA_MCCMD_008_001` ("No Liquid") on aspiration | Transparent non-conductive DiTis do not support capacitive liquid level detection (cLLD). | Duplicate a liquid class, set `SelectedClld=0`, `RetractOutOfLiquidPosition=Z_DISPENSE`, `ZOffset=1.5 mm`; verify 0 cLLD calls in Simulation TraceLog before Real run. |
-| 2 | `FCA_DEVAX_001_075` + uninitialized state | Clicking `Initialize` while tips are still mounted on FCA channels. | Never click `Initialize` with mounted tips (Tier C). Always verify 0 mounted tips via camera + operator before initializing. |
-| 3 | `NullReferenceException` (`VX_APPSM_001_002`) when launching Simulation | Launching a new run while a stale Recovery Point dialog (`VX_RUNTM_002_022`) or broken post-abort session is active. | Restart FluentControl cleanly; on `VX_RUNTM_002_022` explicitly select `Start new run` (never recover an aborted cLLD run after editing liquid class). |
-| 4 | Simulation silently resets tip count in `RuntimeWorkspace` | Running a method in Simulation overwrites `00000001-...xwsp` with the simulated tip state. | Complete Simulation *before* Real runs; always verify TouchTools displays exact physical tip count (e.g. `88 tips`) before pressing `Ok`, and answer **`Yes`** to `VX_APPFR_011_003` ("Start run with stored DiTi positions?"). |
-| 5 | `A worktable needs to be active in order to initialize` | Calling `Run > Initialize Instrument` from the Dashboard with no method/worktable open. | Start initialization via launching a method (which activates its worktable and prompts TouchTools before any arm motion). |
-| 6 | Remote PowerShell JSON corruption / truncation over ToDesk PTY | Single `os.write()` > 4 KB truncates on macOS PTY; Windows ConPTY wraps at column 200 and occasionally duplicates a character at the wrap boundary. | Upload scripts in <= 500-char Base64 chunks to `%TEMP%\*.ps1`, and return stdout Base64-encoded wrapped at **72 columns** (well below 200). |
-| 7 | Synpan `selectList` returns a completely different island's positions | The Synpan account's server-side active workcell was switched elsewhere (e.g., to another island). | Call `POST /exp/system/subject/set/current/work/cell` with `{"currentCellId": "<WORKCELL_ID>"}` at session start. |
-| 8 | Synpan `quoteOrder` fails (`message.common.failed`) & `craftMateriel/query` says `[id]不能为null` | `quoteOrder` is a frontend-only action (not a backend route); `craftMateriel/query` requires explicit `"id"`; `deploy` uses `order/order/task/deployOrder`; `craftSnapshot` is ~620 KB. | Pass `id` to `craftMateriel/query`; synthesize the new order draft locally on the Synpan host by reading `order/order/get` (`craftSnapshot` stays on loopback, 0 KB over remote link) and posting to `order/order/add` (`orderStatus: 2`), `examine` (`3`), `task/deployOrder`, `task/start`. |
-| 9 | Historical XML falsely rejected as "newest XML" | Pulling multiple XMLs to local disk resets all local mtimes to `now`, letting an older historical file sort first. | Preserve remote `LastWriteTimeUtc` with `os.utime()` on every pulled XML and keep strict `taskName` + non-historical SHA-256 verification. |
-| 10 | Plate stuck inside Infinite 200 PRO (`equipmentStatus: working`, task hung at 20%) | Any well exceeding optical limit (~4.0 OD) writes text `"OVER"` into the XML. Older `TecanBio200ProEPlex` (1.1.0) throws `FormatException` ("输入字符串的格式不正确") and never returns `Finish`. | **Prevention**: Pre-dilute stock (~1:50–1:100 for concentrated dye/ink) so all wells stay `< 2.5 OD`, and swap out any plate that already contains `OVER` wells. **Recovery**: Query `POST /exp/dispatcher/process/getTaskRunLog` (`{"taskId": ...}`) to get the errored `stepId`, then call `POST /exp/dispatcher/process/skip` (`{"id": "<stepId>"}`) — Synpan will eject the tray, return the plate to `4-1`, and finish the task cleanly (`taskStatus=8`, reader `free`). |
-| 11 | Small-volume (`10–13 µL`) inaccuracy with `1000 µL` tips & empty 5th premix draw | Free-dispensing `10 µL` with a wide `1000 µL` tip suffers droplet cling; with `ZOffset=1.5 mm` (~2.0 mm above flat well bottom), a `200 µL` premix well drops below tip height once `< 60 µL` remains. | Keep `1000 µL` tip transfers >= `20 µL` (ideally `30–200 µL`) by pre-diluting stock; leave >= `60–80 µL` dead volume in any 96-well premix carrier (or lower `ZOffset` only after bottom-clearance check). |
-| 12 | Trough slot inconsistency (e.g., Slot 6 reading blank) | Empty or water-filled trough channel not visually distinguishable in wide camera view. | Verify every source slot physically before starting, or consolidate to 2 verified ink slots (e.g., Slots 3–4) if stock volume is sufficient. |
+**先确认板在哪、哪个任务占用读板仪。** 读板仪仍在工作时禁止拉托盘、再次派板、重启设备或尝试其他跳步。先查原始 XML、读板驱动日志和现场状态。部分驱动遇到 `OVER` 会报数值解析错误。机械故障和读数解析错误要分开处理。
+
+在星磐主机从本次 `cycle-ledger.json` 取 `taskId`。本次执行命令结束后再预览，保持单人控制。
+
+```powershell
+$task = Read-Host "本次任务 ID"
+python tools/synpan_run.py recover-skip --task-id "$task" --json
+```
+
+1. 先核对控制器上的唯一运行任务、工作岛、任务号、读板仪 `working`、Fluent `free` 和空交接位。工具查 `dispatcher/process/getTaskRunLog`，只接受唯一 `componentStatus == "执行错误"` 的 `stepId`。无匹配、多个错误、现场不符或故障原因不清，停下请操作员处理。
+2. 对照本机原厂帮助、现场人员和故障日志，确认该步确实属于读板而且可跳过，后续出板路径与接收位安全。向人报三行，写明当前状态、推荐与备选、最坏后果。最坏情况包含碰撞、掉板与读数丢失。等明确批准。
+3. **只有本次任务和该步均已获批，才单独运行下列命令。** 预演 ID 与回读不符时停止。`skip` 最多发一次。超时先查设备和账本，禁止自动再发。
+
+```powershell
+$step = Read-Host "本次预演已获批的 stepId"
+python tools/synpan_run.py recover-skip --task-id "$task" --step-id "$step" --execute --json
+```
+
+4. 只在 `taskStatus=8`、零运行、零预留、两台设备 `free`、目标板登记在 `4-1` 且 `3-1` 空时通过软件检查。由现场确认板确实退出并归位。`measurement_verified=false` 表示跳步不会补出有效读数。失去回执时，查看 `writes` 末项和 `stage`，`sending` 表示结果未知。
+
+## 原始文件
+
+- 星磐的解析结果可能漏列。取本次原始 XML，核对任务名与 `Section.Name` 和 `ReadingLabel.name` 完全一致、双重波长、单周期、空 Errors/Warnings 和 96 个不重复的实测值。`OVER` 报出所有饱和孔，禁止补零或拟合。
+- `run` 只取部署后最新文件，时间相同的多个候选、旧文件、未来时间、任一校验失败都不向前寻找“能通过”的旧文件。复制文件时保留 UTC 修改时间，不要用复制时间冒充测量时间。原始目录应隔离其他读板作业。
+- 任务卡住或超时也可单独复核已落盘的原始 XML。使用账本的 `taskName` 和 `deployed_after_ns`，按 [命令表](../../../README.md) 执行 `verify-xml`。文件写入不完整时先等设备完成写盘，只重新校验本地文件。
+
+## 其他常见问题
+
+| 现象 | 先做什么 |
+|---|---|
+| 选错岛或位置不匹配 | 停止共享会话，核对配置与控制器。每条在线命令先设置 `currentCellId` 并回读，仍有冲突就停 |
+| 台账显示位置滞后 | 检查 `resourcePosition` 占用和实物。`craftMateriel/query` 需要显式 `id`，不能仅按名称写入 |
+| 参考工艺不符或没有启动回执 | 不改冻结值、不重发。按新订单号、任务号和账本去控制器核实，见 [工艺冻结](SPEEDUP_GUIDE.md#冻结工艺) |
+| 弹窗正文缺失、登录框、进程崩退 | [门禁](../../../PROMPT.md#弹窗与动作后检查) 只读复核。不能仅凭标题或按钮判断，进程消失或 Error 强制失败 |
+| Recovery Point、未激活工作台或初始化异常 | 查当前方法、载体、工作区、挂头和日志。保持现场，等待操作员按帮助处理。不要自动点恢复或初始化 |
+| 仿真后吸头计数异常 | 对照实际剩余数量、运行工作区和 TouchTools。部分盒不得按满盒重置。`Reset all` 和 `fresh DiTis` 属 C 类 |
+| 无液报警或吸液不准 | 核对槽位、实物、吸头导电性、液类、余量和高度。仅改副本，按本机手册在仿真 TraceLog 核实液面检测与 Z 轨迹。禁止照搬别处固定高度 |
+| 小体积挂滴、源孔被吸空 | 检查吸头规格、最小单步、源孔死体积和重复吸取次数。先做现场清水验证 |
+| 远程输出截断 | 优先在本机运行并留存原文件，只回传摘要。分段传输时校验大小和摘要，不接受半份 JSON |

@@ -1,0 +1,14 @@
+{
+  "tip_ul": 1000,
+  "max_aspirate_ul": 800,
+  "transfers": [
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "A1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "B1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "C1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "D1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "E1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "F1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "G1", "volume_ul": 50, "liquid": "water", "clean_empty": true},
+    {"source": "YOUR_WATER", "source_pos": 1, "dest": "YOUR_PLATE", "dest_pos": "H1", "volume_ul": 50, "liquid": "water", "clean_empty": true}
+  ]
+}

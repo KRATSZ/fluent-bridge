@@ -1,12 +1,17 @@
-# Python
+# Local environments and bytecode
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 
-# Generated runs and worklists
+# Local configuration, including profiles.local.json and site.local.json
+*.local.json
+tools/fluent_bridge/profiles.json
+
+# Runtime evidence, exports and worklists
 out/
 *.log
-
-# Per-machine configuration (contains local paths / method names)
-tools/fluent_bridge/profiles.local.json
+*.gwl
+cycle-ledger.json
+report.json
+measurement.xml

@@ -4,15 +4,15 @@
     "my_fluent": {
       "description": "Copy to profiles.local.json, then replace deck/method and smoke_tests with your own FluentControl workspace and carrier method.",
       "deck": "out/my_worktable.json",
-      "method": "MY_CARRIER_METHOD",
+      "method": "YOUR_CARRIER_METHOD",
       "mode": "sim",
       "smoke_tests": [
         {
-          "name": "water_transfer_10ul",
-          "text": "从 MY_SOURCE[001] 取 10 µL 到 MY_DEST[001] 的 A1，1 通道",
-          "volume_ul": 10.0,
-          "source": "MY_SOURCE[001]",
-          "dest": "MY_DEST[001]"
+          "name": "water_transfer_50ul",
+          "text": "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道",
+          "volume_ul": 50.0,
+          "source": "YOUR_SOURCE[001]",
+          "dest": "YOUR_DEST[001]"
         }
       ]
     }

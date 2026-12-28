@@ -1,0 +1,32 @@
+{
+  "bridge_url": "http://127.0.0.1:30081/exp/",
+  "workcell_id": "YOUR_WORKCELL_ID",
+  "fluent_equipment_id": "YOUR_FLUENT_EQUIPMENT_ID",
+  "reader_equipment_id": "YOUR_READER_EQUIPMENT_ID",
+  "handoff_sites": {
+    "3-1": {
+      "position_id": "YOUR_INPUT_POSITION_ID",
+      "location": "YOUR_INPUT_LOCATION",
+      "location_another_name": "YOUR_INPUT_ALIAS"
+    },
+    "4-1": {
+      "position_id": "YOUR_OUTPUT_POSITION_ID",
+      "location": "YOUR_OUTPUT_LOCATION",
+      "location_another_name": "YOUR_OUTPUT_ALIAS"
+    }
+  },
+  "material": {
+    "name": "YOUR_MATERIAL_NAME",
+    "id": "YOUR_MATERIAL_ID",
+    "kind": "YOUR_MATERIAL_KIND"
+  },
+  "reference_order_no": "YOUR_REFERENCE_ORDER_NO",
+  "frozen_craft_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "known_empty_sha256": ["YOUR_HISTORICAL_EMPTY_XML_SHA256"],
+  "documents_dir": "YOUR_READER_XML_DIRECTORY",
+  "wavelength_nm": 600,
+  "http_timeout_s": 15,
+  "poll_interval_s": 0.5,
+  "task_timeout_s": 900,
+  "xml_timeout_s": 45
+}

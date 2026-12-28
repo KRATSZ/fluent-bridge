@@ -40,7 +40,7 @@ python servers\fluent-mcp\core\worktable.py auto out\my_worktable.json
 ## 3. 配置 profile
 
 ```powershell
-copy tools\fluent_bridge\profiles.example.json tools\fluent_bridge\profiles.local.json
+if (!(Test-Path tools/fluent_bridge/profiles.local.json)) { Copy-Item tools/fluent_bridge/profiles.example.json tools/fluent_bridge/profiles.local.json }
 ```
 
 编辑副本：
@@ -51,13 +51,13 @@ copy tools\fluent_bridge\profiles.example.json tools\fluent_bridge\profiles.loca
   "profiles": {
     "my_fluent": {
       "deck": "out/my_worktable.json",
-      "method": "MY_CARRIER",
+      "method": "YOUR_CARRIER_METHOD",
       "mode": "sim",
       "smoke_tests": [
         {
-          "name": "water_10ul",
-          "text": "从 YOUR_SOURCE[001] 取 10 µL 到 YOUR_DEST[001] 的 A1，1 通道",
-          "volume_ul": 10.0,
+          "name": "water_50ul",
+          "text": "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道",
+          "volume_ul": 50.0,
           "source": "YOUR_SOURCE[001]",
           "dest": "YOUR_DEST[001]"
         }
@@ -77,23 +77,25 @@ copy tools\fluent_bridge\profiles.example.json tools\fluent_bridge\profiles.loca
 - 保持 Windows 处于已登录、桌面未锁定的交互会话，界面自动化依赖这一点。
 - 仿真模式下桥接可以自动启动 FluentControl；真机模式要求软件已经开着。
 
-## 5. 先 dry-run，再最小真机运行
+## 5. 先预演，再原厂仿真，最后才是真机
 
 ```powershell
 # 只生成并检查工作单，不按 Run
-python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 10 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --dry-run
+python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --dry-run
 
-# 第一次真机：清水、10 µL、人工在场
-python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 10 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --mode real --json
+# 核对工作单和参数后在原厂仿真模式执行
+python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --mode sim --json
 ```
 
-第一次真机运行前检查：
+先按 [弹窗与动作后检查](../PROMPT.md#弹窗与动作后检查) 采集快照。确认本站允许示例体积，且同一方法和工作单已通过本次原厂仿真。按 [B 类门禁](../AGENTS.md) 逐项核实。
 
 - 源/目标耗材实例名与台面一致；体积、孔位、通道数正确。
 - 源槽/源板有足够液体，目标孔不会溢出。
 - 枪头盒类型、盒位和余量正确，废液槽位置正确。
 - FluentControl 已连接真机、在 real 模式和 `EditMode`，当前没有别的运行或准备任务。
 - 急停位置清楚，先从小体积水转移开始。
+
+经操作员确认后，按 [README](../README.md) 单独运行 `--mode real` 命令。仿真可能影响运行工作区的吸头计数，切换真机前重新核实实物。
 
 ## 6. 验收证据
 
@@ -109,7 +111,7 @@ python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 10 µL 到 YOUR_DEST[001] �
 - `prepare_call.log`、`driver.log`：准备和驱动阶段日志。
 - 失败时看 `stage`、`error` 以及对应运行目录。桥接不会自动重试真机命令。
 
-如果软件弹出 Recovery Point 提示，驱动会选 `Keep Previous` 并继续，保留原先的恢复点。
+旧驱动可能自动选择 Recovery Point 的 `Keep Previous`。若有未处置的恢复点，先停下核查。独立 `guard.py` 不会拦截驱动内部按钮。出现 `Error`、`SystemSW` 退出或重启时，即使生成回执也要判 `FAILED`。
 
 ## 7. 当前边界
 
