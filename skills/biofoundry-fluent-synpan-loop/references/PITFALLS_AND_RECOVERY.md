@@ -6,7 +6,7 @@
 
 ### L2 已知纯解析异常
 
-[授权和现场条件](../SKILL.md#先分级) 均满足时，直接执行一次，无需预演或手抄 `stepId`。
+[授权和现场条件](../SKILL.md#有序放权) 均满足时，直接执行一次，无需预演或手抄 `stepId`。
 
 ```powershell
 python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json
@@ -29,7 +29,7 @@ $step = Read-Host "本次预演已获批的 stepId"
 python tools/synpan_run.py recover-skip --task-id "$task" --step-id "$step" --execute --json
 ```
 
-**两条路径都要核实退板。** 只在 `taskStatus=8`、零运行、零预留、两台设备 `free`、目标板登记在 `4-1` 且 `3-1` 空时通过软件检查。再核实实物归位。最终报告写明异常和 `measurement_verified=false`。失去回执时，查 `writes` 末项和 `stage`，`sending` 表示结果未知，禁止再次跳步。
+**两条路径都要核实退板。** 只在 `taskStatus=8`、零运行、零预留、两台设备 `free`、目标板登记在 `4-1` 且 `3-1` 空时通过软件检查。再核实实物归位。最终报告写明异常、`parse_markers`（如有）和 `measurement_verified=false`。失去回执时，查 `writes` 末项和 `stage`，`sending` 表示结果未知，禁止再次跳步。
 
 ## 原始文件
 

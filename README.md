@@ -10,16 +10,16 @@
 
 ## 有序放权
 
-| 等级 | 何时使用 | AI 可以做什么 |
-|---|---|---|
-| **L1 首跑或观察** | 新台面、新方法、新液类 | 每步先 dry-run，真机单步确认。清水闭环跑通一次后可升 L2 |
-| **L2 日常默认** | 当次实验已获总授权，方法通过原厂仿真，工艺冻结，初始台面已核实 | 在授权轮次内自动复核现场和回执，连贯执行，无需逐步请示 |
-| **L3 人工确认** | 触及下列四条红线 | 停下，只报三行，分别写当前状态、推荐与备选方案、最坏后果 |
+**L1 首跑或观察**　新台面、新方法、新液类每步先 dry-run，真机单步确认。清水闭环通过一次后可升 L2。没有实验授权只做预演。
+
+**L2 日常默认**　一次实验总授权覆盖整条已验证闭环。方法已通过原厂仿真、工艺已冻结、初始台面已核实后，AI 连续完成约定轮次，无需逐步请示。
+
+**L3 四条红线**　命中即停，只请示三行，分别写当前状态、推荐与备选方案、最坏后果。
 
 1. 挂头重初始化（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）。
-2. 未确认换满盒就重置吸头计数（`Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 或确认 `fresh DiTis`）。
-3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或原因不明也须人工核查。
-4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文不全不能点击。
+2. 未确认换满盒就清空吸头计数。拦截 `Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 及其他 `fresh DiTis` 确认。
+3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或未知故障也不得自动跳步。
+4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文不全始终禁止点击。
 
 ```mermaid
 flowchart LR
@@ -67,7 +67,7 @@ $text = (Get-Content tools/fluent_bridge/profiles.local.json -Raw -Encoding UTF8
 python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json
 ```
 
-核对 `summary`、`worklist_lines` 和 `worklist_preview`。按 [L1 / L2 / L3 约定](AGENTS.md) 执行。显式指定模式，省略 `--dry-run` 时会实际运行。
+核对 `summary`、`worklist_lines` 和 `worklist_preview`。按 [L1 / L2 / L3 约定](AGENTS.md) 执行。显式指定模式，省略 `--dry-run` 时会按所选模式执行。
 
 | 步骤 | 命令 |
 |---|---|
@@ -112,8 +112,9 @@ $task = $ledger.taskId
 $name = $ledger.taskName
 $since = $ledger.deployed_after_ns
 $xml = Join-Path $dir measurement.xml
-# 仅人工恢复时从预演结果取已获批准的 stepId
 ```
+
+仅人工恢复时，从预演结果取已获批准的 `stepId` 赋给 `$step`。
 
 时间戳使用原始文件的 UTC 修改时间。复核复制件时保留原时间。独立 `verify-xml` 未给 `--since-ns` 时只做内容校验，没有站点配置时可用 `--deny-sha256` 逐项指定旧哈希。无拒绝清单时输出 `denied_hash_count=0`。
 

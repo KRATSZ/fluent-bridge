@@ -396,6 +396,42 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(result["sync_material"]["after"]["registered_site"], "4-1")
         self.assertEqual(self.bridge.sent, [c.UPDATE])
 
+    def test_auto_sync_rechecks_occupancy_before_write(self):
+        self.bridge.plate = "4-1"
+
+        def change(path, data):
+            if path == c.QUERY:
+                self.bridge.plate = None
+            return data
+
+        self.bridge.hook = change
+        result = self.command(auto_sync=True, execute=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("occupancy changed", result["error"])
+        self.assertFalse(self.bridge.writes)
+
+    def test_lost_update_or_skip_ack_never_repeats_or_continues(self):
+        def lose_ack(path, data):
+            if path in (c.UPDATE, c.SKIP):
+                raise TimeoutError("ack missing")
+            return data
+
+        self.bridge.hook = lose_ack
+        self.bridge.plate = "4-1"
+        result = self.cli("run", "--auto-sync", "--execute", ok=False)
+        self.assertEqual(self.bridge.sent, [c.UPDATE])
+        self.assertEqual(result["writes"][-1]["state"], "sending")
+
+        self.out = self.folder / "recover"
+        self.bridge.stuck()
+        self.bridge.failed[0]["stepInfo"] = "FormatException"
+        result = self.cli("recover-skip", "--task-id", "active", "--auto-known-parse-error",
+                          "--execute", ok=False)
+        self.assertEqual(self.bridge.sent, [c.UPDATE, c.SKIP])
+        self.assertEqual(result["writes"][-1]["state"], "sending")
+        self.assertEqual(result["autonomy_level"], "L3_HUMAN_REQUIRED")
+        self.assertFalse(result["measurement_verified"])
+
     def test_preview_and_hash_gate(self):
         self.assertTrue(self.command()["ok"])
         self.assertFalse(self.out.exists())
@@ -554,19 +590,22 @@ class CycleTests(unittest.TestCase):
                 self.assertFalse(self.bridge.writes)
 
     def test_auto_skip_rechecks_diagnostic_even_for_same_step_id(self):
-        self.bridge.stuck()
-        self.bridge.failed[0]["stepInfo"] = "FormatException"
+        for index, changed in enumerate(("运动故障", "OVER")):
+            with self.subTest(changed=changed):
+                self.out = self.folder / f"changed-{index}"
+                self.bridge.stuck()
+                self.bridge.failed[0]["stepInfo"] = "FormatException"
 
-        def change(path, data):
-            if path == c.LOG:
-                self.bridge.failed[0]["stepInfo"] = "运动故障"
-            return data
+                def change(path, data):
+                    if path == c.LOG:
+                        self.bridge.failed[0]["stepInfo"] = changed
+                    return data
 
-        self.bridge.hook = change
-        result = self.command("recover-skip", task_id="active", auto_known_parse_error=True, execute=True)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["autonomy_level"], "L3_HUMAN_REQUIRED")
-        self.assertFalse(self.bridge.writes)
+                self.bridge.hook = change
+                result = self.command("recover-skip", task_id="active", auto_known_parse_error=True, execute=True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["autonomy_level"], "L3_HUMAN_REQUIRED")
+                self.assertFalse(self.bridge.writes)
 
     def test_skip_refuses_wrong_task_step_or_multiple_errors(self):
         self.bridge.stuck()

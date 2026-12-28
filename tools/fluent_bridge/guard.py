@@ -27,7 +27,7 @@ RED = {
 STORED_DITI = re.compile(
     r"\b(?:(?:start|run|continue|proceed)\s+with|use|keep|retain|reuse|preserve)\s+"
     r"(?:the\s+)?stored\s+diti\s+positions?\b|(?:沿用|保留|使用)已(?:保存|存储)的?吸头位置", re.I)
-# Only the explanation of the *No* branch is harmless when selecting Yes.
+# Only the explanation of the No branch is harmless when selecting Yes.
 FRESH_ON_NO = re.compile(
     r"""\bno\b['"’”]?\s*(?:[=:→]|->|for|(?:if\s+you\s+want\s+)?(?:to\s+)?"""
     r"(?:(?:run|start)\s+with|use|load))\s*fresh\s*ditis?\b", re.I)
@@ -118,14 +118,15 @@ def _readable(dialog):
                   r"|\b(?:id\s*:\s*)?[a-z]+_[a-z0-9]+_\d{3}_\d{3}\b"
                   r"|\b_?(?:yes|no|ok|cancel|retry|mute|login|do not show again)\b", "", text)
     text = text.strip()
-    return (len(re.findall(r"[^\W\d_]", text)) >= 4 and not text.endswith("...")
+    return (len(re.findall(r"[^\W\d_]", text)) >= 4 and not text.endswith(("...", "…"))
             and text.strip("[]()<> ").casefold() not in {"unreadable", "unavailable", "无法读取", "正文不可读"})
 
 
 def detect_red_triggers(dialog, button=""):
     action = _normalize(button).lstrip("_&").casefold()
     body = _normalize(str(dialog.get("body_text", "")))
-    context = _normalize("\n".join([str(dialog.get("title", "")), str(dialog.get("error_ids", []))]))
+    context = _normalize("\n".join(str(dialog.get(key, "")) for key in
+                                   ("title", "error_ids", "error_id", "dialog_id", "id")))
     stored = (re.search(r"\bVX_APPFR_011_003\b", context + "\n" + body, re.I)
               or STORED_DITI.search(body))
     if stored and action == "yes":
