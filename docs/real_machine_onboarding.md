@@ -52,7 +52,10 @@ if (!(Test-Path tools/fluent_bridge/profiles.local.json)) { Copy-Item tools/flue
     "my_fluent": {
       "deck": "out/my_worktable.json",
       "method": "YOUR_CARRIER_METHOD",
+      "expected_script": "YOUR_REVIEWED_SCRIPT_NAME",
+      "expected_script_guid": "YOUR_REVIEWED_SCRIPT_GUID",
       "mode": "sim",
+      "default_liquid_class": "Water Free Single_50ul_NoLLD",
       "smoke_tests": [
         {
           "name": "water_50ul",
@@ -67,7 +70,9 @@ if (!(Test-Path tools/fluent_bridge/profiles.local.json)) { Copy-Item tools/flue
 }
 ```
 
-`profiles.local.json` 已加入 `.gitignore`。`smoke_tests` 是 `tools/test_fluent_bridge_live.py` 使用的仿真检查配方。
+`profiles.local.json` 已加入 `.gitignore`。`smoke_tests` 是 `tools/test_fluent_bridge_live.py` 使用的仿真检查配方。`default_liquid_class` 写入 GWL 第 8 列，可用 `--liquid-class` 临时覆盖；非导电吸头必须填本机已核实关闭 cLLD 的液类（如 `Water Free Single_50ul_NoLLD`），缺失时生成直接拒绝，不会回退 `Water Free Single`。
+
+从独立审阅过的脚本和方法记录中核对 `expected_script`（脚本自身的 ObjectName）和 `expected_script_guid`（方法 Script 引用的 Guid，与脚本文件名去掉扩展名一致）。不要把刚发现的未知绑定直接设为可信值。缺字段只允许预览，不一致时连预览也会停止。变更后必须重新预览。
 
 ## 4. 原厂仿真
 

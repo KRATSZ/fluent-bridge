@@ -1,6 +1,7 @@
-"""仅在已启动常驻仿真服务后测试对应的一条已预览 smoke_test。不会调用 real。"""
+"""仅在已启动常驻仿真服务后测试对应的一条已预览 smoke_test。只跑 sim，不调用 real。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -64,6 +65,26 @@ def _check_case(case, r, data):
         errs.append('audit has no LoadWorklist')
     if not data.get('evidence') or not Path(data['evidence']).is_file():
         errs.append('evidence missing')
+    feedback = data.get('feedback')
+    if not isinstance(feedback, dict) or not {
+            'action', 'mode', 'ok', 'stage', 'elapsed_ms', 'summary', 'warnings', 'next_hint'} <= set(feedback):
+        errs.append('feedback missing or incomplete')
+    run_dir = Path(str(data.get('run_dir') or ''))
+    manifest_path = run_dir / 'sim_verified.json'
+    if not manifest_path.is_file():
+        errs.append('sim_verified.json missing')
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            preview = run_dir / 'nlrun_normalized.gwl'
+            if (manifest.get('ok') is not True or manifest.get('job') != run_dir.name
+                    or manifest.get('profile') != data.get('profile')
+                    or manifest.get('method') != data.get('method')
+                    or not preview.is_file()
+                    or hashlib.sha256(preview.read_bytes()).hexdigest() != manifest.get('gwl_sha256')):
+                errs.append('sim_verified.json invalid')
+        except Exception as ex:
+            errs.append('sim_verified.json unreadable: %s' % ex)
     return errs
 
 

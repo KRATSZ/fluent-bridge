@@ -1,27 +1,24 @@
 # Fluent + 星磐操作约定
 
-从仓库根目录工作。先读 [操作提示](PROMPT.md) 和 [闭环 Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md)，配置见 [README](README.md)。两台主机各用本地授权会话，星磐在线预演也会选岛，须独占会话。站点值只放 `*.local.json`，现场数据、编号和证据留在本机 `out/`。
+**已放权：纯自然语言 → 仿真验证 → 真机执行，仅守 3 条保命底线。** 根目录；`*.local.json`、`out/` 不提交。
 
-## 有序放权
+## 3 条保命底线（L3）
+停即三行：状态/推荐与备选/最坏后果。
+1. **防串台**：请求模式 `sim`/`real` 必须与 FluentControl 实际 `Instrument Mode: Simulated/Real` 一致。
+2. **防撞机毁耗材**：挂头/硬件故障（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）不自动重初始化或盲跳步；不清空吸头计数（拦截 `Reset all`/`Reset`/`fresh DiTis`/`VX_APPFR_011_003` 选 `No`）；不移动未知坐标、不删改原厂配置/固件；正文不可读/乱码禁点。
+3. **防重复下单与冲突**：同板同时仅一个控制方并守互斥锁；超时/断线先查状态与账本，不盲重发 `RunMethod` 或星磐下单。
 
-**L1 首跑或观察**　新台面、新方法、新液类每步先 dry-run，真机单步确认。清水闭环通过一次后可升 L2。没有实验授权只做预演。
+## 路由与工具
+| 意图 | 入口 | 详情 |
+|---|---|---|
+| Fluent | `python tools/fluent_run.py "<中文>" --dry-run --json`；`--mode sim/real`；`--from-sim <sim> --mode real` | [PROMPT](PROMPT.md) · [api_v2](docs/api_v2.md) |
+| 星磐 | `python tools/synpan_run.py status --json`；`run --execute --auto-sync --json` | [SKILL](skills/biofoundry-fluent-synpan-loop/SKILL.md) |
+| 代码 | `.\.venv\Scripts\code-review-graph.exe search/query/impact/architecture/update` | |
+| 开发/交接 | [PROJECT_STATE](docs/PROJECT_STATE.md) → 阶段 `tasks.md`/`handoff.md`；[DECISIONS](docs/DECISIONS.md) | [README](README.md) · [总计划](docs/development_plan.md) |
 
-**L2 日常默认**　一次实验总授权覆盖整条已验证闭环。方法已通过原厂仿真、工艺已冻结、初始台面已核实后，AI 连续完成约定轮次，无需逐步请示。
+**反馈≤4行**：动作与模式 / 结果与耗时 / 关键证据或告警 / 下一步。
 
-**L3 四条红线**　命中即停，只请示三行，分别写当前状态、推荐与备选方案、最坏后果。
-
-1. 挂头重初始化（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）。
-2. 未确认换满盒就清空吸头计数。拦截 `Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 及其他 `fresh DiTis` 确认。
-3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或未知故障也不得自动跳步。
-4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文不全始终禁止点击。
-
-## L2 执行顺序
-
-每轮自动复核模式、初始化、门、板位、吸头、本机原厂帮助和日志。实物优先，同一块板只交给一个控制方。
-
-1. Fluent 移液、搬板到 `3-1`。读全弹窗并匹配唯一目标按钮。组件启动点 `OK`，TouchTools 核实剩余支数后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留吸头计数。
-2. 实物在 `3-1`、`4-1` 空、机械臂已退出，执行 `python tools/synpan_run.py run --execute --auto-sync --json`。自动选岛、按需同步登记、下单、轮询并校验原始 XML。
-3. 唯一读板报错步骤的 `stepInfo` 明确为纯解析错误（`FormatException`、`输入字符串的格式不正确`、`OVER`）时，用 `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` 退板。报告异常，读数仍未验证。
-4. 核实任务 8、设备 free、零运行和预留、板回 `4-1` 后，Fluent 回板。只有本次 XML 全部 96 孔有效，才离线反算下一轮配方并继续。饱和孔逐一报告。
-
-`--execute` 不代表人工授权。`guard.py` 只判定，无法拦截旧驱动内部动作。`SystemSW` 退出、换进程或出现 `Error` 一律 `FAILED`。超时查本次账本，禁止重复下单或跳步。缺本次证据只报“已修改未验证”。
+## 开发会话
+- **继续开发**：查 `git status/log/diff`；用户指定优先，否则做交接首项并验收更新。
+- **交接当前工作**：停在边界，写 `tasks.md`/`acceptance.md`/`handoff.md` 并同步 `PROJECT_STATE.md`；不提交/推送/改设备。
+- **记录边界**：长输出留 `out/`；旧记录非现状或授权；口令仅授权离线；阶段切换核 `acceptance.md` 后写 `summary.md`。

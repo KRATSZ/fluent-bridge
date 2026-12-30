@@ -1,4 +1,4 @@
-"""本机工作单预览与 API V2 仿真入口。"""
+"""本机工作单预览、仿真验证与真机执行入口。"""
 from __future__ import annotations
 
 import sys

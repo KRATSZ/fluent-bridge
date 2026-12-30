@@ -12,14 +12,14 @@ Add-Type -AssemblyName UIAutomationTypes
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $tc = [System.Windows.Automation.Condition]::TrueCondition
 
-function SwProc { Get-Process SystemSW -ErrorAction SilentlyContinue | Select-Object -First 1 }
 function GetWinList {
-  $p = SwProc
-  if (-not $p) { return @() }
+  $procs = @(Get-Process SystemSW -ErrorAction SilentlyContinue)
+  if ($procs.Count -ne 1) { return @() }
+  $targetPid = $procs[0].Id
   $list = @()
   try {
     foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $tc)) {
-      try { if ($w.Current.ProcessId -eq $p.Id) { $list += $w } } catch { }
+      try { if ($w.Current.ProcessId -eq $targetPid) { $list += $w } } catch { }
     }
   } catch { }
   return $list
@@ -29,6 +29,18 @@ function HasWindow([string]$Name) {
     try { if ($w.Current.Name -eq $Name) { return $true } } catch { }
   }
   return $false
+}
+function GetInstrumentMode {
+  foreach ($w in GetWinList) {
+    try {
+      if ($w.Current.Name -ne 'FluentControl') { continue }
+      $filter = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'InstrumentStatusLbl')
+      $labels = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $filter)
+      if ($labels.Count -eq 1) { return [string]$labels[0].Current.Name }
+    } catch { }
+  }
+  return $null
 }
 function ClickWindowButton([string]$WindowName, [string]$ButtonName, [string]$AutomationId = '') {
   foreach ($w in GetWinList) {
@@ -50,12 +62,23 @@ function ClickWindowButton([string]$WindowName, [string]$ButtonName, [string]$Au
   return $false
 }
 
-if (HasWindow 'FluentControl') {
-  L 'FluentControl already running'
-  exit 0
+$procs = @(Get-Process SystemSW -ErrorAction SilentlyContinue)
+if ($procs.Count -gt 1) {
+  L ('multiple SystemSW processes: ' + (($procs | ForEach-Object { $_.Id }) -join ','))
+  exit 4
+}
+if ((HasWindow 'FluentControl') -and -not (HasWindow 'FluentControl Startup Window')) {
+  $mode = GetInstrumentMode
+  if ($mode -and ($mode -match 'Simulated')) {
+    L ('FluentControl already running simulated: ' + $mode)
+    L 'RESULT=OK'
+    exit 0
+  }
+  L ('existing FluentControl is not simulated: ' + [string]$mode)
+  exit 3
 }
 
-if (-not (SwProc)) {
+if ($procs.Count -eq 0) {
   L 'starting SystemSW -sim'
   try {
     Start-Process -FilePath 'C:\Program Files (x86)\Tecan\FluentControl\SystemSW.exe' `
@@ -71,9 +94,14 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $main = $false
 while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
   Start-Sleep 2
-  if (-not (SwProc)) {
+  $procs = @(Get-Process SystemSW -ErrorAction SilentlyContinue)
+  if ($procs.Count -eq 0) {
     L 'SystemSW process disappeared'
     exit 2
+  }
+  if ($procs.Count -gt 1) {
+    L 'multiple SystemSW processes'
+    exit 4
   }
   # TouchTools startup screen: click Continue whenever it is present.
   foreach ($w in GetWinList) {
@@ -101,12 +129,38 @@ if (-not $main) {
 }
 L ('main window ready at ' + [int]$sw.Elapsed.TotalSeconds + 's')
 
+# Wait until the status label confirms Simulated mode (never accept Real as sim).
+$sim = $false
+while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+  $mode = GetInstrumentMode
+  if ($mode -and ($mode -match 'Simulated')) {
+    $sim = $true
+    L ('instrument mode: ' + $mode)
+    break
+  }
+  if ($mode -and ($mode -match 'Real')) {
+    L ('instrument mode is Real, refusing: ' + $mode)
+    exit 3
+  }
+  Start-Sleep 1
+}
+if (-not $sim) {
+  L 'timeout waiting for Simulated instrument mode'
+  exit 1
+}
+
 # Dismiss the startup notice if it is present. Only FluentControl's OK is clicked;
 # TouchTools may show a method starter with an Ok button that we must not accept.
-Start-Sleep 3
+Start-Sleep 2
 foreach ($i in 1..2) {
   if (ClickWindowButton 'FluentControl' 'OK') { L ('clicked OK (' + $i + ')') }
   Start-Sleep 2
 }
+$mode = GetInstrumentMode
+if (-not ($mode -and ($mode -match 'Simulated'))) {
+  L ('instrument mode changed after startup notice: ' + [string]$mode)
+  exit 3
+}
+L ('instrument mode ready: ' + $mode)
 L 'RESULT=OK'
 exit 0
