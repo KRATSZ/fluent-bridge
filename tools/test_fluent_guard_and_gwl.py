@@ -98,6 +98,30 @@ class GuardTests(unittest.TestCase):
                 result = guard.evaluate_click_policy(doc, "Yes", "Confirm", question)
                 self.assertEqual(result["decision"], "RED_ACTION_BLOCKED")
 
+    def test_touchtools_ok_policy_strict(self):
+        allow = snapshot("Remaining tips: 16", title="TouchTools",
+                         buttons=["Ok", "Reset", "Reset all"])
+        ok = guard.evaluate_click_policy(allow, "Ok", "TouchTools", "tips")
+        self.assertEqual((ok["decision"], ok["autonomy_level"], ok["red_reasons"]),
+                         ("ALLOW", guard.L2, []))
+        refused = [
+            snapshot("Remaining tips: 16. Reset all?", title="TouchTools", buttons=["Ok"]),
+            snapshot("Remaining tips: 16; use fresh DiTis?", title="TouchTools", buttons=["Ok"]),
+            snapshot("Remaining tips: 16", title="TouchTools", buttons=["Ok"], body_complete=False),
+            snapshot("Remaining tips: 16\ufffd", title="TouchTools", buttons=["Ok"]),
+            snapshot("Remaining tips: 16", title="TouchTools", buttons=["Ok", "Ok"]),
+            snapshot("Method Starter", title="TouchTools", buttons=["Ok"]),
+            snapshot("Remaining tips: 16", title="TouchTools", buttons=["Ok", "Ok", "Reset"]),
+        ]
+        for doc in refused:
+            with self.subTest(doc=doc):
+                result = guard.evaluate_click_policy(doc, "Ok", "TouchTools", "tips")
+                self.assertNotEqual(result["decision"], "ALLOW")
+        double = snapshot("Remaining tips: 16", title="TouchTools", buttons=["Ok"])
+        double["dialogs"].append(dict(double["dialogs"][0]))
+        self.assertEqual(guard.evaluate_click_policy(double, "Ok", "TouchTools", "tips")["decision"],
+                         "BLOCKED")
+
     def test_no_dialog_or_no_substantive_body(self):
         frames = [dict(snapshot(), systemsw_running=False), dict(snapshot(), dialogs=[]),
                   dict(snapshot(), dialogs=snapshot()["dialogs"] * 2),

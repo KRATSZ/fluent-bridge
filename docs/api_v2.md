@@ -19,8 +19,11 @@ Fluent 主机的通用常驻控制器：同一交互桌面常开 FluentControl�
 
 - 自然语言或 `--transfers <json> [--multi-dispense]`：`--dry-run` 预览；`--mode sim` 执行并写 `sim_verified.json`；`--from-sim <sim_dir> --mode real` 校验工作单 sha256 后复用；`--mode real` 可直接执行新方案。
 - 液类：优先级 `--liquid-class` > profile `default_liquid_class`（GWL 第 8 列）；非导电吸头须指定本机核实关闭 cLLD 的液类（如 `Water Free Single_50ul_NoLLD`）。两者皆缺或 transfers 行未写 `liquid_class` 时拒绝生成，绝不回退 `Water Free Single`；`--from-sim`/`--run-method` 不接受 `--liquid-class`（改液类须重新仿真）。
+- `--switch-mode sim|real`：免重启热切锁定的 `Instrument Mode`。优先经 `resident.submit_action("switch_mode", timeout=..., extra={"mode": ...})`；常驻宿主未运行（端点缺失/连接失败）时回退 `tools/fluent_bridge/switch_mode.ps1 -TargetMode <mode>`。输出统一 `feedback`（`action="switch_mode"`、`mode`、`ok`、`stage`、`elapsed_ms`、`summary`、`warnings`、`next_hint`）；切换后仍须以 `--status` 核对界面模式防串台。
+- `--auto-touchtools-ok`（默认关）：非 dry-run 的 text/from-sim/transfers/run-method 提交期间，后台轻线程只读轮询 `guard.capture_snapshot()`；仅当唯一 `TouchTools` 窗口正文含 `tips` 且 `guard.evaluate_click_policy(snap, "Ok", dialog_title="TouchTools", expect_text="tips")` 返回 `ALLOW` 时，用 `click_dialog.ps1` 点击唯一 `Ok` 一次，并记录 `auto_touchtools_click`。命中 Reset/红线、正文不可读/乱码、按钮不唯一或任何异常绝不点击，只记 `warnings`；提交返回后立即以 `threading.Event` 停止后台线程。
 - 现成方法：`--run-method <method_name> --mode sim|real`（搬板/回板/清洗等无 GWL 方法）；`--list-methods --json`。
 - 查询与控制：`--status --json`、`--pause`、`--resume`、`--stop`、`--clear-pending`（均可 `--json`）。JSON 顶层含 `feedback`：`action/mode/ok/stage/elapsed_ms/summary/warnings/next_hint`。
+- 台面核验：`python tools/camera_snap.py --zoom --json`（配置 `tools/camera.local.json`，模板 `camera.example.json`，支持 `--local`/`--ssh-host`/`--ffmpeg`/`--out-dir`/`--cameras`）。仅拍单帧（`-frames:v 1 -q:v 2`，无后台常驻），远端经 ssh + scp 拉回，`cam1` 按 `crops` 裁 `deck`/`hotels` 放大图；返回 `{"ok","captured_at","mode","files","zoom_files","elapsed_ms","error"}`，100% 脱敏。
 
 ## 执行与验收
 

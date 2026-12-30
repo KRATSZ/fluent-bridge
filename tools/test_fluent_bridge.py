@@ -19,6 +19,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -27,7 +28,8 @@ ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from fluent_bridge import cli, resident  # noqa: E402
+import camera_snap  # noqa: E402
+from fluent_bridge import cli, guard, resident  # noqa: E402
 
 
 FEEDBACK_KEYS = {'action', 'mode', 'ok', 'stage', 'elapsed_ms', 'summary', 'warnings', 'next_hint'}
@@ -449,6 +451,360 @@ def main() -> int:
             rc, data, _, _ = run_cli(['--start-sim', '--json', '--out-dir', str(td / 'out_simstart2')])
         check('CLI --start-sim failure rc=1',
               rc == 1 and data and data.get('ok') is False and 'timeout' in str(data.get('error')))
+
+        # 6b) --switch-mode sim|real（常驻宿主热切 + 宿主未运行离线回退）
+        for target in ('sim', 'real'):
+            with patch.object(resident, 'submit_action',
+                              return_value={'ok': True, 'mode': target, 'stage': 'done'},
+                              create=True) as mocked:
+                rc, data, _, _ = run_cli(['--switch-mode', target, '--json'])
+            called_ok = (mocked.call_count == 1 and mocked.call_args.args[0] == 'switch_mode'
+                         and mocked.call_args.kwargs.get('timeout') == 300
+                         and mocked.call_args.kwargs.get('extra') == {'mode': target})
+            check('CLI --switch-mode %s via resident' % target,
+                  rc == 0 and data and data.get('ok') is True
+                  and data.get('action') == 'switch_mode' and data.get('mode') == target
+                  and (data.get('action_result') or {}).get('stage') == 'done' and called_ok,
+                  'rc=%s calls=%s' % (rc, mocked.call_args))
+            check_feedback('CLI --switch-mode ' + target, data)
+
+        with patch.object(resident, 'submit_action',
+                          return_value={'ok': False, 'error': 'mode mismatch', 'stage': 'mode'},
+                          create=True) as mocked:
+            rc, data, _, _ = run_cli(['--switch-mode', 'sim', '--json'])
+        check('CLI --switch-mode resident failure no fallback',
+              rc == 1 and data and data.get('ok') is False and data.get('stage') == 'mode'
+              and 'mode mismatch' in str(data.get('error')) and mocked.call_count == 1)
+
+        for fake_exc in (ValueError('本机 API 服务未启动。先预览并运行 tools/fluent_host.py'),
+                         ConnectionRefusedError('connection refused')):
+            with patch.object(resident, 'submit_action', side_effect=fake_exc, create=True), \
+                 patch.object(cli, '_switch_mode_offline',
+                              return_value={'ok': True, 'mode': 'real', 'stage': 'done',
+                                            'via': 'switch_mode.ps1'}) as offline:
+                rc, data, _, _ = run_cli(['--switch-mode', 'real', '--json'])
+            check('CLI --switch-mode offline fallback (%s)' % type(fake_exc).__name__,
+                  rc == 0 and data and data.get('ok') is True and data.get('mode') == 'real'
+                  and offline.call_count == 1 and offline.call_args.args[0] == 'real',
+                  'rc=%s error=%s' % (rc, (data or {}).get('error')))
+
+        fake_pkg = td / 'fake_pkg'
+        fake_pkg.mkdir()
+        fake_script = fake_pkg / 'switch_mode.ps1'
+        fake_script.write_text('# fake switch_mode', encoding='utf-8')
+        fake_proc = MagicMock(returncode=0, stdout='{"ok": true, "mode": "sim", "stage": "done"}',
+                              stderr='')
+        with patch.object(cli, 'PKG_DIR', fake_pkg), \
+             patch.object(cli.subprocess, 'run', return_value=fake_proc) as run_mock:
+            off = cli._switch_mode_offline('sim', 30)
+        cmd = run_mock.call_args.args[0] if run_mock.call_args else []
+        check('switch_mode.ps1 fallback command',
+              off.get('ok') is True and '-File' in cmd and str(fake_script) in cmd
+              and '-TargetMode' in cmd and cmd[cmd.index('-TargetMode') + 1] == 'sim',
+              str(cmd))
+        with patch.object(cli, 'PKG_DIR', td / 'no_such_pkg'):
+            missing = cli._switch_mode_offline('real', 10)
+        check('switch_mode.ps1 missing reports error',
+              missing.get('ok') is False and 'switch_mode.ps1' in str(missing.get('error')))
+
+        # 6c) --auto-touchtools-ok（后台轮询 + 严格 ALLOW 才点唯一 Ok 一次）
+        def touch_dialog(body='Remaining tips: 16', buttons=('Ok', 'Reset', 'Reset all'),
+                         complete=True):
+            return {'title': 'TouchTools', 'body_text': body, 'buttons': list(buttons),
+                    'body_complete': complete}
+
+        def touch_snapshot(dialogs=None, pids=None):
+            return {'systemsw_running': True, 'systemsw_pids': [4321] if pids is None else pids,
+                    'main_window_title': 'FluentControl',
+                    'instrument_mode_ui': _mode_label('sim'),
+                    'dialogs': dialogs if dialogs is not None else [touch_dialog()]}
+
+        def run_watch(snapshot, clicker=None):
+            stop = threading.Event()
+            state = {}
+            seen = []
+
+            def capture():
+                seen.append(1)
+                stop.set()
+                return snapshot
+
+            clicker = clicker or MagicMock(return_value={'ok': True, 'invoked': True})
+            cli._watch_and_confirm_touchtools(stop, state, capture=capture, clicker=clicker,
+                                              interval=0.001)
+            return state, clicker, seen
+
+        allow_snap = touch_snapshot()
+        state, clicker, seen = run_watch(allow_snap)
+        check('auto-touchtools ALLOW clicks Ok once',
+              state.get('clicked') is True and state.get('attempts') == 1
+              and state.get('decision') == 'ALLOW' and clicker.call_count == 1
+              and clicker.call_args.args[0] == allow_snap, str(state))
+        with patch.object(guard, 'invoke_click', return_value={'ok': True, 'invoked': True}) as inv:
+            cli._touchtools_click(allow_snap)
+        check('auto-touchtools clicker targets only Ok',
+              inv.call_count == 1 and inv.call_args.args[:2] == (4321, 'Ok')
+              and inv.call_args.kwargs.get('dialog_title') == 'TouchTools', str(inv.call_args))
+        bad_clicker = MagicMock(side_effect=ValueError('click boom'))
+        state, _, seen = run_watch(allow_snap, clicker=bad_clicker)
+        check('auto-touchtools clicker error recorded once no retry',
+              bad_clicker.call_count == 1 and len(seen) == 1
+              and state.get('attempts') == 1 and state.get('clicked') is False
+              and 'click boom' in str(state.get('click_error')), str(state))
+        blocked_cases = [
+            ('Reset all in body', touch_snapshot([touch_dialog('Remaining tips: 16. Reset all?')])),
+            ('fresh DiTis in body', touch_snapshot([touch_dialog('Remaining tips: 16; use fresh DiTis?')])),
+            ('unreadable body', touch_snapshot([touch_dialog('Remaining tips: 16', complete=False)])),
+            ('garbled body', touch_snapshot([touch_dialog('Remaining tips: 16\ufffd')])),
+            ('duplicate Ok', touch_snapshot([touch_dialog(buttons=('Ok', 'Ok', 'Reset'))])),
+            ('no tips text', touch_snapshot([touch_dialog('Method Starter')])),
+            ('two TouchTools dialogs', touch_snapshot([touch_dialog(), touch_dialog()])),
+            ('no dialog', touch_snapshot([])),
+        ]
+        for label, snap in blocked_cases:
+            state, clicker, seen = run_watch(snap)
+            check('auto-touchtools refuses: ' + label,
+                  clicker.call_count == 0 and not state.get('clicked') and bool(seen),
+                  str(state))
+
+        # 默认关闭：不带 --auto-touchtools-ok 不启动轮询
+        with patched(fx.submit('sim')), \
+             patch.object(guard, 'capture_snapshot',
+                          side_effect=AssertionError('must not poll without flag')):
+            rc, data, _, _ = run_cli(['从墨水槽取 10 µL 到 96孔板的 A1，1 通道', '--profile', 'demo',
+                                      '--mode', 'sim', '--json', '--out-dir', str(td / 'out_tt_off')])
+        check('CLI auto-touchtools off by default',
+              rc == 0 and data and data.get('auto_touchtools_click') is None)
+
+        # dry-run 即使带 flag 也不轮询
+        with patched(fx.submit('sim')), \
+             patch.object(guard, 'capture_snapshot',
+                          side_effect=AssertionError('must not poll on dry-run')):
+            rc, data, _, _ = run_cli(['从墨水槽取 10 µL 到 96孔板的 A1，1 通道', '--profile', 'demo',
+                                      '--mode', 'sim', '--dry-run', '--auto-touchtools-ok',
+                                      '--json', '--out-dir', str(td / 'out_tt_dry')])
+        check('CLI auto-touchtools skipped on dry-run',
+              rc == 0 and data and data.get('ok') is True
+              and data.get('auto_touchtools_click') is None)
+
+        # 非 dry-run（text run_gwl）在 ALLOW 时自动点一次
+        clicked_event = threading.Event()
+        invoke_calls = []
+
+        def fake_invoke(pid, button, dialog_title=None, timeout=10):
+            invoke_calls.append((pid, button, dialog_title))
+            clicked_event.set()
+            return {'ok': True, 'invoked': True}
+
+        base_submit = fx.submit('sim')
+
+        def waiting_submit(action, *, timeout=30, job=None, extra=None):
+            clicked_event.wait(5)
+            return base_submit(action, timeout=timeout, job=job, extra=extra)
+
+        fx.calls.clear()
+        stack = patched(waiting_submit)
+        stack.enter_context(patch.object(guard, 'capture_snapshot', return_value=allow_snap))
+        stack.enter_context(patch.object(guard, 'invoke_click', side_effect=fake_invoke))
+        with stack:
+            rc, data, _, err = run_cli(['从墨水槽取 10 µL 到 96孔板的 A1，1 通道', '--profile', 'demo',
+                                        '--mode', 'sim', '--auto-touchtools-ok', '--json',
+                                        '--out-dir', str(td / 'out_tt_on')])
+        tt = (data or {}).get('auto_touchtools_click') or {}
+        check('CLI auto-touchtools ALLOW clicks during run_gwl',
+              rc == 0 and data and data.get('ok') is True and invoke_calls == [(4321, 'Ok', 'TouchTools')]
+              and tt.get('clicked') is True and tt.get('attempts') == 1 and tt.get('click_ok') is True
+              and tt.get('decision') == 'ALLOW',
+              'rc=%s tt=%s calls=%s err=%s' % (rc, tt, invoke_calls, (err or '')[-80:]))
+        check_feedback('CLI auto-touchtools on', data)
+
+        # --run-method 同样生效
+        clicked_event.clear()
+        invoke_calls.clear()
+        base_method_submit = fx.submit('real')
+
+        def waiting_method_submit(action, *, timeout=30, job=None, extra=None):
+            clicked_event.wait(5)
+            return base_method_submit(action, timeout=timeout, job=job, extra=extra)
+
+        real_touch_snap = touch_snapshot()
+        real_touch_snap['instrument_mode_ui'] = _mode_label('real')
+        stack = patched(waiting_method_submit)
+        stack.enter_context(patch.object(guard, 'capture_snapshot', return_value=real_touch_snap))
+        stack.enter_context(patch.object(guard, 'invoke_click', side_effect=fake_invoke))
+        with stack:
+            rc, data, _, err = run_cli(['--run-method', 'Demo_Return_Plate', '--mode', 'real',
+                                        '--auto-touchtools-ok', '--json',
+                                        '--out-dir', str(td / 'out_tt_method')])
+        tt = (data or {}).get('auto_touchtools_click') or {}
+        check('CLI auto-touchtools ALLOW clicks during run_method',
+              rc == 0 and data and data.get('ok') is True and invoke_calls == [(4321, 'Ok', 'TouchTools')]
+              and tt.get('clicked') is True and tt.get('attempts') == 1,
+              'rc=%s tt=%s calls=%s' % (rc, tt, invoke_calls))
+
+        # 后台线程异常只进 warnings，不弄崩主流程
+        error_event = threading.Event()
+
+        def broken_capture():
+            error_event.set()
+            raise ValueError('snapshot boom')
+
+        base_submit_err = fx.submit('sim')
+
+        def waiting_err_submit(action, *, timeout=30, job=None, extra=None):
+            error_event.wait(5)
+            return base_submit_err(action, timeout=timeout, job=job, extra=extra)
+
+        stack = patched(waiting_err_submit)
+        stack.enter_context(patch.object(guard, 'capture_snapshot', side_effect=broken_capture))
+        stack.enter_context(patch.object(guard, 'invoke_click',
+                                         side_effect=AssertionError('must not click')))
+        with stack:
+            rc, data, _, _ = run_cli(['从墨水槽取 10 µL 到 96孔板的 A1，1 通道', '--profile', 'demo',
+                                      '--mode', 'sim', '--auto-touchtools-ok', '--json',
+                                      '--out-dir', str(td / 'out_tt_err')])
+        warns = ' '.join((data or {}).get('warnings') or [])
+        check('CLI auto-touchtools exception only warns',
+              rc == 0 and data and data.get('ok') is True
+              and 'auto-touchtools' in warns and 'snapshot boom' in warns
+              and ((data or {}).get('auto_touchtools_click') or {}).get('clicked') is False,
+              warns[:160])
+
+        # 6d) camera_snap 配置/命令/抓帧 mock（脱敏、只读单帧）
+        ex_cfg = camera_snap.load_config(camera_snap.EXAMPLE_CONFIG_PATH)
+        check('camera.example.json parses',
+              isinstance(ex_cfg.get('cameras'), dict) and set(ex_cfg['cameras']) >= {'cam1', 'cam2'}
+              and isinstance(ex_cfg.get('crops'), dict) and 'deck' in ex_cfg['crops']
+              and 'hotels' in ex_cfg['crops'] and ex_cfg.get('video_size') == '1920x1080')
+        try:
+            camera_snap.load_config(td / 'missing_camera.json')
+            missing_raised = False
+        except camera_snap.CameraError:
+            missing_raised = True
+        check('camera_snap missing config rejected', missing_raised)
+        forbidden = ('220100' + '4668', 'D28_' + 'Ink_', 'C:' + '\\' + 'Users' + '\\')
+        for fname in ('camera_snap.py', 'camera.example.json'):
+            text = (HERE / fname).read_text(encoding='utf-8')
+            check('camera_snap desensitized ' + fname,
+                  not any(token in text for token in forbidden))
+
+        local_cmd = camera_snap.build_local_command('ffmpeg', 'video=@device_pnp_TEST_CAM_1',
+                                                    '1920x1080', td / 'cam1.jpg')
+        check('camera_snap local command single frame',
+              local_cmd[0] == 'ffmpeg' and '-frames:v' in local_cmd
+              and local_cmd[local_cmd.index('-frames:v') + 1] == '1'
+              and local_cmd[local_cmd.index('-q:v') + 1] == '2'
+              and 'video=@device_pnp_TEST_CAM_1' in local_cmd
+              and local_cmd[-1] == str(td / 'cam1.jpg'), str(local_cmd))
+        remote_cmd = camera_snap.build_remote_ffmpeg_command(
+            r'D:\Program Files (x86)\EVCapture\ffmpeg.exe', 'video=@device_pnp_TEST_CAM_1',
+            '1920x1080', 'remote.jpg')
+        check('camera_snap remote command quoted single frame',
+              '"D:\\Program Files (x86)\\EVCapture\\ffmpeg.exe"' in remote_cmd
+              and '-frames:v 1 -q:v 2' in remote_cmd and 'video=@device_pnp_TEST_CAM_1' in remote_cmd
+              and remote_cmd.endswith(' remote.jpg'), remote_cmd)
+        ssh_cmd, scp_cmd = camera_snap.build_remote_commands(
+            'camhost', 'ffmpeg', 'video=@device_pnp_TEST_CAM_1', '1920x1080',
+            'remote.jpg', td / 'cam1.jpg')
+        check('camera_snap remote ssh/scp assembly',
+              ssh_cmd[:2] == ['ssh', 'camhost'] and '-frames:v 1 -q:v 2' in ssh_cmd[2]
+              and scp_cmd[0] == 'scp' and scp_cmd[1] == 'camhost:remote.jpg'
+              and scp_cmd[2] == str(td / 'cam1.jpg'), str((ssh_cmd, scp_cmd)))
+
+        cam_cfg = {
+            'ssh_host': 'camhost', 'ffmpeg': 'ffmpeg', 'video_size': '1920x1080',
+            'cameras': {'cam1': 'video=@device_pnp_TEST_CAM_1',
+                        'cam2': 'video=@device_pnp_TEST_CAM_2'},
+            'crops': {'deck': [0, 420, 1150, 660], 'hotels': [1020, 120, 900, 720]},
+        }
+        cam_cfg_path = td / 'camera_test.json'
+        cam_cfg_path.write_text(json.dumps(cam_cfg), encoding='utf-8')
+        cam_out = td / 'cam_local'
+        cam_commands = []
+
+        def fake_cam_run(cmd, timeout=None):
+            cam_commands.append(list(cmd))
+            if str(cmd[0]) == 'ffmpeg':
+                Path(cmd[-1]).write_bytes(b'fake-jpg')
+            return True, ''
+
+        crop_calls = []
+
+        def fake_crop(src, dst, box):
+            crop_calls.append((Path(src).name, Path(dst).name, list(box)))
+            Path(dst).write_bytes(b'fake-crop')
+            return True, 'mock'
+
+        with patch.object(camera_snap, '_run_command', side_effect=fake_cam_run), \
+             patch.object(camera_snap, 'crop_image', side_effect=fake_crop):
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = camera_snap.main(['--config', str(cam_cfg_path), '--local', '--zoom',
+                                       '--ffmpeg', 'ffmpeg', '--out-dir', str(cam_out),
+                                       '--cameras', 'cam1,cam2', '--json'])
+        try:
+            cam_data = json.loads(out_buf.getvalue())
+        except Exception:
+            cam_data = {}
+        check('camera_snap local capture + zoom JSON',
+              rc == 0 and cam_data.get('ok') is True and cam_data.get('mode') == 'local'
+              and set(cam_data.get('files') or {}) == {'cam1', 'cam2'}
+              and all(Path(p).is_file() for p in (cam_data.get('files') or {}).values())
+              and set(cam_data.get('zoom_files') or {}) == {'deck', 'hotels'}
+              and all(Path(p).is_file() for p in (cam_data.get('zoom_files') or {}).values())
+              and {'ok', 'captured_at', 'mode', 'files', 'zoom_files', 'elapsed_ms', 'error'}
+              <= set(cam_data), 'rc=%s data=%s' % (rc, cam_data))
+        check('camera_snap local used single frame only, no ssh/scp',
+              len(cam_commands) == 2 and all(str(c[0]) == 'ffmpeg' for c in cam_commands)
+              and all('-frames:v' in c and c[c.index('-frames:v') + 1] == '1'
+                      and c[c.index('-q:v') + 1] == '2' for c in cam_commands)
+              and [call[2] for call in crop_calls] == [[0, 420, 1150, 660], [1020, 120, 900, 720]],
+              str(cam_commands))
+
+        cam_out_remote = td / 'cam_remote'
+        remote_commands = []
+
+        def fake_remote_run(cmd, timeout=None):
+            remote_commands.append(list(cmd))
+            if str(cmd[0]) == 'scp':
+                Path(cmd[-1]).write_bytes(b'fake-remote-jpg')
+            return True, ''
+
+        with patch.object(camera_snap, '_run_command', side_effect=fake_remote_run):
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = camera_snap.main(['--config', str(cam_cfg_path),
+                                       '--out-dir', str(cam_out_remote),
+                                       '--cameras', 'cam1', '--json'])
+        try:
+            cam_data = json.loads(out_buf.getvalue())
+        except Exception:
+            cam_data = {}
+        scp_cmds = [c for c in remote_commands if c and c[0] == 'scp']
+        ssh_cmds = [c for c in remote_commands if c and c[0] == 'ssh']
+        check('camera_snap remote capture uses ssh ffmpeg + scp',
+              rc == 0 and cam_data.get('ok') is True and cam_data.get('mode') == 'remote'
+              and 'cam1' in (cam_data.get('files') or {})
+              and Path(cam_data['files']['cam1']).is_file()
+              and len(scp_cmds) == 1 and scp_cmds[0][1].startswith('camhost:camera_snap_')
+              and any('-frames:v 1 -q:v 2' in c[2] for c in ssh_cmds)
+              and any(c[:4] == ['ssh', 'camhost', 'cmd', '/c'] for c in ssh_cmds),
+              'rc=%s cmds=%s' % (rc, remote_commands[:3]))
+
+        with patch.object(camera_snap, '_run_command',
+                          side_effect=AssertionError('must not capture placeholder config')):
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = camera_snap.main(['--config', str(camera_snap.EXAMPLE_CONFIG_PATH), '--local',
+                                       '--out-dir', str(td / 'cam_placeholder'), '--json'])
+        try:
+            cam_data = json.loads(out_buf.getvalue())
+        except Exception:
+            cam_data = {}
+        check('camera_snap placeholder example rejected safely',
+              rc == 1 and cam_data.get('ok') is False and '占位符' in str(cam_data.get('error'))
+              and not (td / 'cam_placeholder' / 'cam1_placeholder.jpg').exists(),
+              str(cam_data.get('error')))
 
         # 7) --transfers + --multi-dispense（gwl_fast 真实规划 + mock 归一化/宿主）
         transfers_path = td / 'transfers.json'

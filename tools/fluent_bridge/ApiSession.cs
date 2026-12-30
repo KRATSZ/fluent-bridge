@@ -20,7 +20,7 @@ public sealed class ApiSession
     readonly string initialMethod;
     readonly bool verifiedIndex;
     readonly bool reviewedCrash;
-    readonly string expectedMode;
+    string expectedMode;
     readonly bool autoAnswerStoredTips;
     bool active;
     long expires;
@@ -365,7 +365,10 @@ public sealed class ApiSession
                 }
             }
         }
-        Require(count == 1 && match == method, "Runnable method not unique/exact");
+        // Methods without a TouchTools tag may be absent from GetAllRunnableMethods()
+        // yet still runnable via PrepareMethod(); only reject ambiguous or wrong-case matches here.
+        if (count > 0)
+            Require(count == 1 && match == method, "Runnable method not unique/exact");
     }
 
     void Command(string line)
@@ -400,7 +403,7 @@ public sealed class ApiSession
             string argValue = args["value"] == null ? null : Convert.ToString(args["value"]);
             bool hasBool = (bool)args["hasBool"];
             bool boolValue = (bool)args["bool"];
-            bool latchErrors = command != "status" && command != "list-methods";
+            bool latchErrors = command != "status" && command != "list-methods" && command != "refresh-mode";
             try
             {
                 long expiresMs = (long)args["expires"];
@@ -412,6 +415,10 @@ public sealed class ApiSession
                         try
                         {
                             CheckProcessAlive();
+                            // Never hide the real runtime state behind a non-fatal dialog block.
+                            state = runtime.GetFluentStatus().ToString();
+                            ready = runtime.IsReady();
+                            try { progress = runtime.GetProgress(); } catch { progress = null; }
                             string current = ReadModeLabel();
                             string detected = DetectMode(current);
                             lock (gate)
@@ -425,9 +432,6 @@ public sealed class ApiSession
                                 else detectedMode = detected;
                                 if (error == null && blocked != null) error = blocked;
                             }
-                            state = runtime.GetFluentStatus().ToString();
-                            ready = runtime.IsReady();
-                            try { progress = runtime.GetProgress(); } catch { progress = null; }
                         }
                         catch (Exception ex)
                         {
@@ -475,6 +479,7 @@ public sealed class ApiSession
                         runtime.PrepareMethod(method);
                         break;
                     case "poll":
+                        CheckMode();
                         CheckProcess();
                         state = State();
                         if (state != "EditMode" && state != "RunModePreRunChecks" && state != "RunModePreparingRun")
@@ -527,18 +532,51 @@ public sealed class ApiSession
                         lock (gate) { active = false; dialogs.Clear(); }
                         break;
                     case "reset-error":
-                        CheckProcessNoBlock();
-                        CheckMode();
+                        // Recovery from a non-fatal dialog block must never depend on the
+                        // stale blocked latch, active flag or an old mode label.
+                        CheckProcessAlive();
                         state = runtime.GetFluentStatus().ToString();
                         Require(state == "EditMode", "reset-error requires EditMode: " + state);
                         lock (gate)
                         {
-                            Require(blocked == null || !blockedFatal, blocked ?? "Fatal error cannot be cleared");
+                            Require(!blockedFatal, blocked ?? "Fatal error cannot be cleared");
                             blocked = null;
                             blockedFatal = false;
                             active = false;
                             dialogs.Clear();
                         }
+                        CheckProcessAlive();
+                        break;
+                    case "refresh-mode":
+                        // Idle-only hot mode sync. Single-run commands still pin and verify
+                        // mode through CheckMode() and RequireCommandMode().
+                        CheckProcessAlive();
+                        state = runtime.GetFluentStatus().ToString();
+                        Require(state == "EditMode", "refresh-mode requires EditMode: " + state);
+                        string refreshLabel = ReadModeLabel();
+                        string refreshDetected = DetectMode(refreshLabel);
+                        Require(refreshDetected != null, "Ambiguous instrument mode");
+                        string refreshTarget = null;
+                        if (!String.IsNullOrEmpty(requestedMode) && requestedMode.Trim().Length > 0)
+                        {
+                            refreshTarget = requestedMode.Trim().ToLowerInvariant();
+                            if (refreshTarget == "auto") refreshTarget = null;
+                            else Require(refreshTarget == "sim" || refreshTarget == "real", "Invalid requested mode");
+                        }
+                        lock (gate)
+                        {
+                            Require(!active, "refresh-mode requires an idle session");
+                            Require(blocked == null, blocked ?? "Blocked session");
+                            if (refreshTarget != null)
+                                Require(refreshDetected == refreshTarget,
+                                    "Instrument mode mismatch: expected " + refreshTarget + ", detected " + refreshDetected);
+                            mode = refreshLabel;
+                            detectedMode = refreshDetected;
+                            boundMode = refreshDetected;
+                            if (expectedMode != "auto" || refreshTarget != null)
+                                expectedMode = refreshTarget ?? refreshDetected;
+                        }
+                        CheckProcessAlive();
                         break;
                     case "get-var":
                         CheckMode();
@@ -603,6 +641,7 @@ public sealed class ApiSession
             reply["pid"] = process.Id;
             reply["dialogs"] = dialogs.ToArray();
             reply["error"] = error;
+            reply["blocked"] = blocked != null;
             reply["blocked_fatal"] = blockedFatal;
             if (runnable != null) reply["runnable_methods"] = runnable.ToArray();
             if (maintenance != null) reply["maintenance_methods"] = maintenance.ToArray();

@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import time
 from pathlib import Path
 
@@ -16,7 +17,9 @@ from .session import (AUDIT, Worker, baseline_for, crash_record, execute, finger
 ROOT = cli.DEFAULT_OUT_DIR
 ENDPOINT = ROOT / "session.local.json"
 PENDING = ROOT / "pending.local.json"
-ACTIONS = {"run_gwl", "run_method", "status", "list_methods", "pause", "resume", "stop", "clear_pending"}
+SWITCH_MODE = Path(__file__).with_name("switch_mode.ps1")
+ACTIONS = {"run_gwl", "run_method", "status", "list_methods", "pause", "resume", "stop",
+           "clear_pending", "switch_mode"}
 JOB_ACTIONS = {"run_gwl", "run_method"}
 
 
@@ -53,6 +56,10 @@ def submit_action(action, *, timeout=30, job=None, extra=None):
             data["extra"] = extra
     else:
         require(job in (None, ""), "Unexpected job for control action")
+        if action == "switch_mode":
+            if extra is not None:
+                require(isinstance(extra, dict), "Invalid extra")
+                data["extra"] = extra
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=2) as conn:
         # No request is sent until the idle host responds. Busy callers cannot queue work.
         with conn.makefile("rb") as stream:
@@ -152,6 +159,31 @@ def receive(conn, key):
     return action, timeout, None, None, extra
 
 
+def _run_switch_mode_script(target_mode, timeout):
+    """Invoke the pure-UIA mode menu switch script and return its JSON result."""
+    require(target_mode in ("sim", "real"), "Invalid target mode")
+    require(type(timeout) is int and 1 <= timeout <= 3600, "Invalid timeout")
+    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(SWITCH_MODE), "-TargetMode", target_mode, "-TimeoutSec", str(timeout)]
+    try:
+        completed = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                                   timeout=timeout + 10)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "switch_mode script timed out", "target_mode": target_mode}
+    lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        detail = (completed.stderr or "").strip()
+        return {"ok": False, "target_mode": target_mode,
+                "error": detail or f"switch_mode script failed with exit code {completed.returncode}"}
+    try:
+        result = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "Invalid switch_mode script output", "target_mode": target_mode}
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "Invalid switch_mode script output", "target_mode": target_mode}
+    return result
+
+
 def current_mode(worker, timeout=10):
     status = worker("status", timeout)
     require(not status.get("error"), status.get("error") or "Worker status failed")
@@ -225,7 +257,7 @@ def prepare_job(action, folder, extra, worker, pinned, preview_job, host_mode):
     raise ValueError("Unsupported job action")
 
 
-def control_action(action, worker, timeout):
+def control_action(action, worker, timeout, extra=None, mode=None):
     try:
         if action == "status":
             result = dict(worker("status", timeout))
@@ -245,17 +277,57 @@ def control_action(action, worker, timeout):
         if action == "clear_pending":
             status = dict(worker("status", timeout))
             state = status.get("state")
+            if status.get("blocked_fatal"):
+                return {"ok": False, "action": "clear_pending", "state": state,
+                        "error": status.get("error") or "Fatal error cannot be cleared"}
             if state != "EditMode":
                 return {"ok": False, "action": "clear_pending", "state": state,
                         "error": status.get("error") or f"Not in EditMode: {state}"}
             reset = dict(worker("reset-error", timeout))
-            if reset.get("error"):
+            if reset.get("error") or reset.get("state") != "EditMode":
                 return {"ok": False, "action": "clear_pending", "state": reset.get("state"),
-                        "error": reset.get("error")}
+                        "error": reset.get("error") or f"Not in EditMode: {reset.get('state')}"}
             cleared = PENDING.exists()
             PENDING.unlink(missing_ok=True)
             result = dict(reset)
             result.update(ok=True, action="clear_pending", cleared=cleared, error=None)
+            return result
+        if action == "switch_mode":
+            if PENDING.exists():
+                return {"ok": False, "action": "switch_mode",
+                        "error": "Pending job. Confirm EditMode and use clear_pending before switching mode"}
+            extra = extra or {}
+            target = extra.get("mode")
+            if target not in ("sim", "real"):
+                return {"ok": False, "action": "switch_mode", "error": "Target mode must be sim or real"}
+            script_timeout = extra.get("timeout", timeout)
+            if type(script_timeout) is not int or not 1 <= script_timeout <= 3600:
+                return {"ok": False, "action": "switch_mode", "error": "Invalid switch timeout"}
+            status = dict(worker("status", timeout))
+            state = status.get("state")
+            if status.get("blocked_fatal") or status.get("blocked"):
+                return {"ok": False, "action": "switch_mode", "state": state,
+                        "error": status.get("error") or "Blocked session"}
+            if state != "EditMode":
+                return {"ok": False, "action": "switch_mode", "state": state,
+                        "error": f"Not in EditMode: {state}"}
+            switched = _run_switch_mode_script(target, script_timeout)
+            if not switched.get("ok"):
+                return {"ok": False, "action": "switch_mode", "state": state,
+                        "error": switched.get("error") or "Mode switch failed"}
+            refreshed = dict(worker("refresh-mode", timeout))
+            if refreshed.get("error") or refreshed.get("state") != "EditMode":
+                return {"ok": False, "action": "switch_mode", "state": refreshed.get("state"),
+                        "error": refreshed.get("error") or f"Not in EditMode: {refreshed.get('state')}",
+                        "switch": switched}
+            detected = refreshed.get("detected_mode")
+            if detected != target:
+                return {"ok": False, "action": "switch_mode", "state": refreshed.get("state"),
+                        "error": f"Instrument mode mismatch: requested {target}, detected {detected}",
+                        "switch": switched}
+            result = dict(refreshed)
+            result.update(ok=True, action="switch_mode", target_mode=target,
+                          changed=switched.get("changed"), switch=switched)
             return result
     except (OSError, ValueError, AttributeError, KeyError, TypeError, json.JSONDecodeError) as exc:
         return {"ok": False, "action": action, "error": str(exc)}
@@ -266,6 +338,7 @@ def serve(listener, worker, pinned, key, prior_failure=None, *, manual_previous=
           mode="auto", auto_answer_tips=True):
     # Public correlation ID, independent of the private endpoint key.
     resident_id = secrets.token_hex(16)
+    host_mode = mode
     while True:
         try:
             conn, _ = listener.accept()
@@ -280,12 +353,15 @@ def serve(listener, worker, pinned, key, prior_failure=None, *, manual_previous=
                 _send(conn, {"error": str(exc)})
                 continue
             if action not in JOB_ACTIONS:
-                _send(conn, control_action(action, worker, timeout))
+                result = control_action(action, worker, timeout, extra=extra, mode=host_mode)
+                if action == "switch_mode" and result.get("ok"):
+                    host_mode = result.get("detected_mode") or result.get("target_mode") or host_mode
+                _send(conn, result)
                 continue
             try:
                 if PENDING.exists():
                     raise ValueError("Pending job. Confirm EditMode and use clear_pending before new work")
-                req, preview, inputs = prepare_job(action, folder, extra, worker, pinned, preview_job, mode)
+                req, preview, inputs = prepare_job(action, folder, extra, worker, pinned, preview_job, host_mode)
                 require(pinned is None or inputs == pinned, "Does not match reviewed preview")
             except (ValueError, KeyError, TypeError, OSError, cli.BridgeError) as exc:
                 _send(conn, {"error": str(exc)})

@@ -11,7 +11,8 @@
 ## 路由与工具
 | 意图 | 入口 | 详情 |
 |---|---|---|
-| Fluent | `python tools/fluent_run.py "<中文>" --dry-run --json`；`--mode sim/real`；`--from-sim <sim> --mode real` | [PROMPT](PROMPT.md) · [api_v2](docs/api_v2.md) |
+| Fluent | `python tools/fluent_run.py "<中文>" --dry-run --json`；`--mode sim/real`；`--from-sim <sim> --mode real`；`--switch-mode sim/real`（免重启热切）；`--auto-touchtools-ok`（安全过 TouchTools Ok） | [PROMPT](PROMPT.md) · [api_v2](docs/api_v2.md) |
+| 看台面/交接位 | `python tools/camera_snap.py --zoom --json`（双摄只读单帧；配置 `tools/camera.local.json`） | |
 | 星磐 | `python tools/synpan_run.py status --json`；`run --execute --auto-sync --json` | [SKILL](skills/biofoundry-fluent-synpan-loop/SKILL.md) |
 | 代码 | `.\.venv\Scripts\code-review-graph.exe search/query/impact/architecture/update` | |
 | 开发/交接 | [PROJECT_STATE](docs/PROJECT_STATE.md) → 阶段 `tasks.md`/`handoff.md`；[DECISIONS](docs/DECISIONS.md) | [README](README.md) · [总计划](docs/development_plan.md) |

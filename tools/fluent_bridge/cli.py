@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,7 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from . import evidence
+from . import evidence, guard
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG_DIR = Path(__file__).resolve().parent
@@ -33,7 +34,7 @@ ACTION_FLAGS = (
     ('run_method', 'run_method'), ('from_sim', 'from_sim'), ('transfers', 'transfers'),
     ('status', 'status'), ('list_methods', 'list_methods'), ('pause', 'pause'),
     ('resume', 'resume'), ('stop', 'stop'), ('clear_pending', 'clear_pending'),
-    ('start_sim', 'start_sim'),
+    ('start_sim', 'start_sim'), ('switch_mode', 'switch_mode'),
 )
 
 
@@ -504,6 +505,206 @@ def _submit_gwl(run_dir: Path, timeout: int):
     return resident.submit(run_dir, timeout)
 
 
+TOUCHTOOLS_DIALOG_TITLE = 'TouchTools'
+TOUCHTOOLS_EXPECT_TEXT = 'tips'
+TOUCHTOOLS_POLL_SECONDS = 0.25
+TOUCHTOOLS_JOIN_SECONDS = 2.0
+
+
+def _is_resident_unavailable(exc: BaseException) -> bool:
+    """仅当常驻宿主未运行/连接不上时返回 True；业务拒绝或协议错误不触发回退。"""
+    if isinstance(exc, (ConnectionError, TimeoutError, FileNotFoundError)):
+        return True
+    if isinstance(exc, OSError):
+        return True
+    text = str(exc)
+    return any(token in text for token in (
+        '本机 API 服务未启动', 'Host unavailable', 'Host disconnected',
+        'Connection refused', '拒绝连接', 'actively refused',
+    ))
+
+
+def _switch_mode_offline(mode: str, timeout: int) -> dict:
+    """常驻宿主未运行时的回退：直接调用 switch_mode.ps1 -TargetMode <mode>。"""
+    script = PKG_DIR / 'switch_mode.ps1'
+    if not script.is_file():
+        return {'ok': False, 'mode': mode, 'stage': 'switch-mode', 'via': 'switch_mode.ps1',
+                'error': '常驻宿主未运行，且找不到回退脚本：%s' % script}
+    cmd = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+           '-File', str(script), '-TargetMode', str(mode)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=max(10, int(timeout)))
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'mode': mode, 'stage': 'switch-mode', 'via': 'switch_mode.ps1',
+                'error': 'switch_mode.ps1 超时', 'returncode': None}
+    except OSError as exc:
+        return {'ok': False, 'mode': mode, 'stage': 'switch-mode', 'via': 'switch_mode.ps1',
+                'error': '无法运行 switch_mode.ps1：%s' % exc, 'returncode': None}
+    payload = {}
+    raw = (proc.stdout or '').strip()
+    if raw:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line.startswith('{'):
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                payload = parsed
+                break
+    ok = (proc.returncode == 0 and payload.get('ok', True) is not False
+          and not payload.get('error'))
+    detail = payload.get('error')
+    if not ok and not detail:
+        tail = (proc.stderr or proc.stdout or '').strip().splitlines()
+        detail = tail[-1][-300:] if tail else 'switch_mode.ps1 退出码 %s' % proc.returncode
+    out = {
+        'ok': bool(ok),
+        'mode': payload.get('mode') or mode,
+        'stage': str(payload.get('stage') or ('done' if ok else 'switch-mode')),
+        'error': None if ok else str(detail),
+        'via': 'switch_mode.ps1',
+        'returncode': proc.returncode,
+    }
+    if isinstance(payload.get('warnings'), list):
+        out['warnings'] = [str(item) for item in payload['warnings']]
+    return out
+
+
+def _switch_mode_dispatch(mode: str, timeout: int) -> tuple[dict, str]:
+    """优先常驻宿主热切；宿主未运行时回退脚本。返回 (data, via)。"""
+    from . import resident
+    fn = getattr(resident, 'submit_action', None)
+    try:
+        if not callable(fn):
+            raise ConnectionError('常驻宿主未提供 submit_action')
+        data = fn('switch_mode', timeout=timeout, extra={'mode': mode})
+        if not isinstance(data, dict):
+            raise ValueError('常驻宿主返回非对象')
+        return data, 'resident'
+    except BridgeError:
+        raise
+    except Exception as exc:
+        if _is_resident_unavailable(exc):
+            return _switch_mode_offline(mode, timeout), 'switch_mode.ps1'
+        raise BridgeError('api', '常驻宿主切换模式调用失败：%s' % exc) from exc
+
+
+def _touchtools_click(snapshot: dict) -> dict:
+    pids = snapshot.get('systemsw_pids') if isinstance(snapshot, dict) else None
+    if not (isinstance(pids, list) and len(pids) == 1 and type(pids[0]) is int and pids[0] > 0):
+        raise ValueError('TouchTools 自动确认缺少唯一 SystemSW PID')
+    return guard.invoke_click(pids[0], 'Ok', dialog_title=TOUCHTOOLS_DIALOG_TITLE)
+
+
+def _watch_and_confirm_touchtools(stop_event, state, *, capture=None, clicker=None, interval=None):
+    """只读轮询唯一 TouchTools 窗；仅 guard ALLOW 且正文含 tips 时点唯一 Ok 一次。
+
+    红线、Reset/Reset all、正文不可读、按钮不唯一或任何异常都绝不点击。
+    """
+    capture = capture or guard.capture_snapshot
+    clicker = clicker or _touchtools_click
+    interval = TOUCHTOOLS_POLL_SECONDS if interval is None else interval
+    state.setdefault('polls', 0)
+    state.setdefault('attempts', 0)
+    state.setdefault('clicked', False)
+    while not stop_event.is_set():
+        try:
+            snapshot = capture()
+            state['polls'] = int(state.get('polls') or 0) + 1
+            dialogs = snapshot.get('dialogs') if isinstance(snapshot, dict) else None
+            touches = ([d for d in dialogs if isinstance(d, dict)
+                        and d.get('title') == TOUCHTOOLS_DIALOG_TITLE]
+                       if isinstance(dialogs, list) else [])
+            if len(touches) == 1:
+                body = touches[0].get('body_text')
+                if isinstance(body, str) and TOUCHTOOLS_EXPECT_TEXT in body.casefold():
+                    state['dialog_seen'] = True
+                    decision = guard.evaluate_click_policy(
+                        snapshot, 'Ok', dialog_title=TOUCHTOOLS_DIALOG_TITLE,
+                        expect_text=TOUCHTOOLS_EXPECT_TEXT)
+                    state['decision'] = decision.get('decision')
+                    state['code'] = decision.get('code')
+                    if decision.get('decision') == 'ALLOW' and not decision.get('red_reasons'):
+                        state['attempts'] = int(state.get('attempts') or 0) + 1
+                        try:
+                            clicked = clicker(snapshot)
+                        except Exception as exc:
+                            state['clicked'] = False
+                            state['click_error'] = '%s: %s' % (type(exc).__name__, exc)
+                            return
+                        state['clicked'] = True
+                        state['click'] = clicked
+                        return
+        except Exception as exc:
+            state.setdefault('errors', []).append('%s: %s' % (type(exc).__name__, exc))
+        if stop_event.wait(max(0.01, float(interval))):
+            return
+
+
+def _record_touchtools_result(result: dict, state: dict, thread) -> None:
+    warnings = result.setdefault('warnings', [])
+    for err in state.get('errors') or []:
+        warnings.append('auto-touchtools 轮询异常：%s' % err)
+    if thread is not None and thread.is_alive():
+        warnings.append('auto-touchtools 后台线程未在等待时间内退出（已请求停止）')
+    click = state.get('click')
+    info = {
+        'enabled': True,
+        'clicked': bool(state.get('clicked')),
+        'attempts': int(state.get('attempts') or 0),
+        'polls': int(state.get('polls') or 0),
+        'dialog_seen': bool(state.get('dialog_seen')),
+        'decision': state.get('decision'),
+        'code': state.get('code'),
+    }
+    if state.get('click_error'):
+        info['clicked'] = False
+        info['click_ok'] = False
+        info['click_error'] = str(state['click_error'])
+        warnings.append('auto-touchtools 点击 Ok 异常：%s' % state['click_error'])
+    elif isinstance(click, dict):
+        info['click_ok'] = bool(click.get('ok'))
+        info['invoked'] = bool(click.get('invoked', click.get('ok')))
+        if click.get('error'):
+            info['click_error'] = str(click['error'])
+        if not info['click_ok']:
+            warnings.append('auto-touchtools 点击 Ok 未成功：%s' % (click.get('error') or '未知原因'))
+    elif state.get('clicked'):
+        info['click_ok'] = False
+        warnings.append('auto-touchtools 点击 Ok 返回非对象结果')
+    result['auto_touchtools_click'] = info
+
+
+def _submit_with_touchtools_watch(args, result: dict, submit_fn):
+    """提交期间后台监听 TouchTools 确认窗；返回后立即触发 Event 优雅退出。"""
+    if not getattr(args, 'auto_touchtools_ok', False) or getattr(args, 'dry_run', False):
+        return submit_fn()
+    stop = threading.Event()
+    state: dict = {}
+    thread = None
+    try:
+        thread = threading.Thread(target=_watch_and_confirm_touchtools, args=(stop, state),
+                                  name='touchtools-watch', daemon=True)
+        thread.start()
+    except Exception as exc:
+        state.setdefault('errors', []).append('%s: %s' % (type(exc).__name__, exc))
+        thread = None
+    try:
+        return submit_fn()
+    finally:
+        stop.set()
+        if thread is not None:
+            try:
+                thread.join(timeout=TOUCHTOOLS_JOIN_SECONDS)
+            except Exception as exc:
+                state.setdefault('errors', []).append('%s: %s' % (type(exc).__name__, exc))
+        _record_touchtools_result(result, state, thread)
+
+
 def _start_simulator(log_path: Path, timeout: int) -> dict:
     script = PKG_DIR / 'ensure_sim.ps1'
     if not script.is_file():
@@ -628,6 +829,10 @@ def _print_human(result: dict) -> None:
             print('原因:', result.get('error'))
     if result.get('evidence'):
         print('证据:', result.get('evidence'))
+    tt = result.get('auto_touchtools_click')
+    if isinstance(tt, dict) and tt.get('enabled'):
+        print('TouchTools 自动确认: clicked=%s attempts=%s decision=%s' % (
+            tt.get('clicked'), tt.get('attempts'), tt.get('decision')))
     if result.get('sim_verified'):
         print('仿真凭证:', result.get('sim_verified'))
     if result.get('start_log'):
@@ -644,6 +849,7 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = ('示例: python tools/fluent_run.py "从墨水槽取 100 µL 到 96孔板的 A1，8 通道" --mode sim --json\n'
               '      python tools/fluent_run.py --from-sim <sim_run_dir> --mode real --json\n'
               '      python tools/fluent_run.py --run-method Demo_Return_Plate --mode sim --json\n'
+              '      python tools/fluent_run.py --switch-mode sim --json\n'
               '      python tools/fluent_run.py --status --json')
     ap = argparse.ArgumentParser(
         description='纯自然语言 / 结构化规划 -> FluentControl 工作单 -> 仿真验证 -> 真机执行。',
@@ -669,6 +875,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--resume', action='store_true', help='恢复当前运行（经常驻宿主）')
     ap.add_argument('--stop', action='store_true', help='停止当前运行（经常驻宿主）')
     ap.add_argument('--clear-pending', action='store_true', help='清理待处理状态（经常驻宿主，先核对账本）')
+    ap.add_argument('--switch-mode', choices=['sim', 'real'], metavar='sim|real',
+                    help='免重启热切 Instrument Mode（优先常驻宿主，宿主未运行回退 switch_mode.ps1）')
+    ap.add_argument('--auto-touchtools-ok', action='store_true',
+                    help='非 dry-run 执行期间自动确认唯一 TouchTools Ok（仅正文含 tips 且 guard ALLOW 时点一次）')
     # 直接运行无 GWL 方法
     ap.add_argument('--run-method', metavar='METHOD', help='不生成 GWL，直接经常驻宿主运行现成方法（支持 --mode sim|real）')
     # 仿真凭证复用
@@ -801,7 +1011,50 @@ def main(argv: list[str] | None = None) -> int:
         'action_result': None,
         'carrier': None,
         'start_returncode': None,
+        'auto_touchtools_click': None,
     }
+
+    # ---- 免重启热切 sim/real ----
+    if action == 'switch_mode':
+        target = args.switch_mode
+        result['mode'] = target
+        try:
+            data, via = _switch_mode_dispatch(target, args.timeout)
+            if not isinstance(data, dict):
+                data = {'ok': False, 'error': '切换模式返回非对象'}
+            if via == 'resident' and not isinstance(data.get('mode'), str):
+                data['mode'] = target
+            ok = bool(data.get('ok')) and not data.get('error')
+            result.update(
+                ok=ok,
+                stage=str(data.get('stage') or ('done' if ok else 'switch-mode')),
+                error=None if ok else str(data.get('error') or '切换模式失败'),
+                action_result=data,
+                mode=_mode_tag(data.get('mode')) or target,
+            )
+            if isinstance(data.get('warnings'), list):
+                result['warnings'].extend(str(w) for w in data['warnings'])
+            label = '仿真' if target == 'sim' else '真机'
+            if ok:
+                result['feedback_summary'] = '已热切换到%s模式（免重启，via=%s）' % (label, via)
+                hint = '先 --status --json 核对 Instrument Mode 与请求模式一致，再提交方案。'
+            else:
+                result['feedback_summary'] = '切换%s模式失败：%s' % (label, result['error'])
+                hint = '先 --status --json 核对 Instrument Mode 与设备状态；不要盲重试或重启 FluentControl。'
+            _finalize(result, args.json, action, started, hint)
+            return 0 if ok else 1
+        except BridgeError as ex:
+            result.update(ok=False, stage=ex.stage, error=str(ex))
+            result['feedback_summary'] = '切换模式失败：%s' % ex
+            _finalize(result, args.json, action, started,
+                      '先 --status --json 核对 Instrument Mode 与常驻宿主；不要盲重试。')
+            return 2
+        except Exception as ex:
+            result.update(ok=False, stage='internal', error='%s: %s' % (type(ex).__name__, ex))
+            result['feedback_summary'] = '切换模式失败：%s' % ex
+            _finalize(result, args.json, action, started,
+                      '查看错误与日志后重试；不要盲重试或重启 FluentControl。')
+            return 3
 
     # ---- 设备控制 / 一键启仿真（不需要 profile / 不产生 run_dir） ----
     if action in CONTROL_ACTIONS or action == 'start_sim':
@@ -985,7 +1238,9 @@ def main(argv: list[str] | None = None) -> int:
             extra = {'method': method, 'mode': mode, 'profile': pname,
                      'deck': deck_value}
             try:
-                data = fn('run_method', timeout=args.timeout, job=run_dir.name, extra=extra)
+                data = _submit_with_touchtools_watch(
+                    args, result,
+                    lambda: fn('run_method', timeout=args.timeout, job=run_dir.name, extra=extra))
             except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
                 raise BridgeError('api', '未获得有效回执，请核对本轮记录，禁止自动重发。%s' % exc)
             if not isinstance(data, dict):
@@ -1125,7 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
         say('[2/3] 提交给本机常驻 V2 %s 服务...' % ('真机' if mode == 'real' else '仿真'))
         evidence_path = run_dir / 'evidence.json'
         try:
-            data = _submit_gwl(run_dir, args.timeout)
+            data = _submit_with_touchtools_watch(
+                args, result, lambda: _submit_gwl(run_dir, args.timeout))
         except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
             raise BridgeError('api', '未获得有效回执，请核对本轮记录，禁止自动重发。%s' % exc)
         if not isinstance(data, dict):

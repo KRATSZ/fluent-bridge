@@ -67,7 +67,7 @@ class SessionTests(unittest.TestCase):
     def fake(self, command, timeout):
         self.calls.append(command)
         state = "EditMode" if command in ("check", "complete", "status", "reset-error", "pause",
-                                          "resume", "stop") else None
+                                          "resume", "stop", "refresh-mode") else None
         if command == "poll":
             state = self.states.pop(0)
         if command == "run":
@@ -1090,3 +1090,137 @@ class SessionTests(unittest.TestCase):
                 self.assertIn(action, self.calls)
             thread.join(2)
             self.assertFalse(thread.is_alive())
+
+    def test_nonfatal_dialog_block_clear_pending_recovers_without_restart(self):
+        with self.listening(3, pinned=None) as (thread, pending):
+            pending.write_text(json.dumps({"job": "20000101-000000"}), encoding="utf-8")
+            self.worker_overrides["status"] = dict(
+                state="EditMode", mode="Instrument Mode: Simulated (TECAN,FLUENT,1234567890)",
+                detected_mode="sim", error="Unanswered CommonErrorDialog; inspect locally",
+                blocked_fatal=False,
+                dialogs=[{"id": "FCA_DEVAX_001_075", "body": "", "answered": False}])
+            status = resident.submit_action("status", timeout=3)
+            self.assertFalse(status["ok"])
+            self.assertEqual(status["state"], "EditMode")
+            self.assertEqual(status["pending"]["job"], "20000101-000000")
+            cleared = resident.submit_action("clear_pending", timeout=3)
+            self.assertTrue(cleared["ok"], cleared)
+            self.assertTrue(cleared["cleared"])
+            self.assertEqual(cleared["action"], "clear_pending")
+            self.assertEqual(cleared["dialogs"], [])
+            self.assertFalse(pending.exists())
+            self.assertEqual(self.calls, ["status", "status", "reset-error"])
+            self.worker_overrides.pop("status")
+            second, _ = self.make_job("20000101-010106")
+            self.states = [session.PREPARING, session.FINISHED, "EditMode"]
+            self.audit.write_text("Date;User;Record Type;Method;Script;Statement;Remarks;Reason\n"
+                                  + "a" * 64 + "\n", encoding="utf-8")
+            result = resident.submit(second, 4)
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(pending.exists())
+
+    def test_clear_pending_refuses_fatal_block(self):
+        with self.listening(1, pinned=None) as (thread, pending):
+            pending.write_text(json.dumps({"job": "20000101-000000"}), encoding="utf-8")
+            self.worker_overrides["status"] = dict(state="EditMode", error="API error: hardware fault",
+                                                   blocked_fatal=True)
+            result = resident.submit_action("clear_pending", timeout=3)
+            self.assertFalse(result["ok"])
+            self.assertIn("hardware fault", result["error"])
+            self.assertTrue(pending.exists())
+            self.assertEqual(self.calls, ["status"])
+
+    def test_prepare_waits_through_waiting_for_system(self):
+        self.states = ["RunModeWaitingForSystem", session.PREPARING, session.FINISHED, "EditMode"]
+        result = self.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([item["state"] for item in result["states"]],
+                         ["EditMode", "RunModeWaitingForSystem", session.PREPARING,
+                          "RunModeRunFinished", "EditMode"])
+        self.assertEqual(self.calls.count("run"), 1)
+
+    def test_switch_mode_hot_sync_and_rejects_busy_or_pending(self):
+        script_calls = []
+
+        def switch_script(target, timeout):
+            script_calls.append((target, timeout))
+            if target == "real":
+                self.mode = "Instrument Mode: Real (TECAN,FLUENT,1234567890)"
+            else:
+                self.mode = "Instrument Mode: Simulated (TECAN,FLUENT,1234567890)"
+            return {"ok": True, "changed": True, "before_mode": "sim" if target == "real" else "real",
+                    "after_mode": target, "target_mode": target, "pid": 1, "elapsed_ms": 5, "error": None}
+
+        stale_folder = self.root / "20000101-010120"
+        stale_folder.mkdir()
+        real_folder = self.root / "20000101-010121"
+        real_folder.mkdir()
+        with self.listening(6, pinned=None, mode="sim") as (thread, pending):
+            with patch.object(resident, "_run_switch_mode_script", side_effect=switch_script) as script:
+                pending.write_text(json.dumps({"job": "20000101-000000"}), encoding="utf-8")
+                blocked = resident.submit_action("switch_mode", timeout=3, extra={"mode": "real"})
+                self.assertFalse(blocked["ok"])
+                self.assertIn("Pending", blocked["error"])
+                self.assertEqual(script.call_count, 0)
+                pending.unlink()
+                self.worker_overrides["status"] = dict(state="RunModeRunning")
+                busy = resident.submit_action("switch_mode", timeout=3, extra={"mode": "real"})
+                self.assertFalse(busy["ok"])
+                self.assertIn("Not in EditMode", busy["error"])
+                self.assertEqual(script.call_count, 0)
+                self.worker_overrides.pop("status")
+                bad = resident.submit_action("switch_mode", timeout=3, extra={"mode": "auto"})
+                self.assertFalse(bad["ok"])
+                self.assertIn("sim or real", bad["error"])
+                self.assertEqual(script.call_count, 0)
+                result = resident.submit_action("switch_mode", timeout=3, extra={"mode": "real"})
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["action"], "switch_mode")
+                self.assertEqual(result["detected_mode"], "real")
+                self.assertEqual(result["target_mode"], "real")
+                self.assertTrue(result["changed"])
+                self.assertEqual(script_calls, [("real", 3)])
+                self.assertEqual(self.mode, "Instrument Mode: Real (TECAN,FLUENT,1234567890)")
+                self.assertIn("refresh-mode", self.calls)
+                # The stale sim request is rejected after the hot switch.
+                with self.assertRaisesRegex(ValueError, "Requested mode does not match host mode"):
+                    resident.submit_action(
+                        "run_method", timeout=4, job=stale_folder.name,
+                        extra={"method": "Demo_Return_Plate", "mode": "sim", "profile": "demo",
+                               "deck": str(self.root / "deck.json")})
+                self.assertFalse((self.root / "pending.local.json").exists())
+                # A real-mode request is accepted by the same resident without restart.
+                self.events = ["Running", "Run finished successfully."]
+                self.audit_method = "Demo_Return_Plate"
+                self.states = [session.PREPARING, session.FINISHED, "EditMode"]
+                real = resident.submit_action(
+                    "run_method", timeout=4, job=real_folder.name,
+                    extra={"method": "Demo_Return_Plate", "mode": "real", "profile": "demo",
+                           "deck": str(self.root / "deck.json")})
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(real["ok"], real)
+                self.assertEqual(real["mode_expected"], "real")
+                self.assertFalse(pending.exists())
+
+    def test_switch_mode_script_failure_does_not_refresh_worker(self):
+        with self.listening(1, pinned=None, mode="sim") as (thread, pending):
+            with patch.object(resident, "_run_switch_mode_script",
+                              return_value={"ok": False, "error": "Not in EditMode: Mode: RUNNING"}) as script:
+                result = resident.submit_action("switch_mode", timeout=3, extra={"mode": "real"})
+                self.assertFalse(result["ok"])
+                self.assertIn("Not in EditMode", result["error"])
+                script.assert_called_once_with("real", 3)
+                self.assertNotIn("refresh-mode", self.calls)
+
+    @unittest.skipUnless(shutil.which("powershell.exe"), "Windows PowerShell not available")
+    def test_switch_mode_script_parses_without_errors(self):
+        script = Path(session.WORKER).with_name("switch_mode.ps1")
+        command = ("$errors = $null; "
+                   f"[void][System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$errors); "
+                   "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }")
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, text=True, timeout=30, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

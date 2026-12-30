@@ -339,7 +339,7 @@ def execute(call, run_dir, pinned, request, preview, timeout, audit_dir=AUDIT, *
         report["audit_started_at"] = window.isoformat()
         step("prepare")
         before = elapsed()
-        wait_for(PREPARING, {"RunModePreRunChecks", PREPARING})
+        wait_for(PREPARING, {"RunModePreRunChecks", "RunModeWaitingForSystem", PREPARING})
         report["timings_ms"]["prepare_wait"] = round(elapsed() - before, 2)
         if wait_for_choice:
             require(len(report["dialogs"]) == 1 and report["dialogs"][0].get("deferred") is True,

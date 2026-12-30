@@ -13,8 +13,12 @@ python tools/fluent_run.py --from-sim <sim_run_dir> --mode real --json  # 真机
 python tools/fluent_run.py "$q" --mode real --json     # 直接真机
 python tools/fluent_run.py --transfers <json> [--multi-dispense] --mode sim --json
 python tools/fluent_run.py --run-method Demo_Return_Plate --mode sim --json
+python tools/fluent_run.py --switch-mode sim|real --json  # 免重启热切模式（宿主优先，未运行回退 switch_mode.ps1）
+python tools/fluent_run.py "$q" --mode real --auto-touchtools-ok --json  # 自动安全过 TouchTools Ok（仅唯一 ALLOW 含 tips 点一次）
 python tools/fluent_run.py --status --json             # 另有 --list-methods / --pause / --resume / --stop / --clear-pending
+python tools/camera_snap.py --zoom --json              # 双摄抓帧看台面/交接位（只读单帧；配置 tools/camera.local.json）
 ```
+`--auto-touchtools-ok` 默认关闭；仅非 dry-run 的 text/from-sim/transfers/run-method 生效，红线/Reset/不可读正文坚决不点。
 
 ## 弹窗与动作后检查
 ```powershell
