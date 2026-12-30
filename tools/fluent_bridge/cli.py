@@ -1,12 +1,4 @@
-# -*- coding: utf-8 -*-
-"""一句中文 -> 工作单 -> FluentControl -> 审计回读。
-
-入口见 tools/fluent_run.py。这个模块负责：
-  * 读取台面 profile
-  * 从 FluentControl 载体方法自动发现工作单路径和工作区并做一致性校验
-  * 生成/归一化 GWL，必要时自动拉起仿真软件
-  * 调用 drive.ps1 执行并读回证据
-"""
+"""中文指令、预览和本机 API V2 仿真客户端。"""
 from __future__ import annotations
 
 import argparse
@@ -14,10 +6,7 @@ import contextlib
 import html
 import io
 import json
-import os
 import re
-import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -29,8 +18,6 @@ MCP_DIR = ROOT / 'servers' / 'fluent-mcp'
 BASE_PROFILES_PATH = PKG_DIR / 'profiles.json'
 LOCAL_PROFILES_PATH = PKG_DIR / 'profiles.local.json'
 EXAMPLE_PROFILES_PATH = PKG_DIR / 'profiles.example.json'
-DRIVE_PS1 = PKG_DIR / 'drive.ps1'
-START_SIM_PS1 = PKG_DIR / 'ensure_sim.ps1'
 DEFAULT_OUT_DIR = ROOT / 'out' / 'fluent_bridge'
 DEFAULT_DB_DIR = Path(r'C:\ProgramData\Tecan\VisionX\DataBase\UserSpecific')
 
@@ -99,7 +86,10 @@ def discover_carrier(method_name: str, db_dir: str | Path | None = None) -> Carr
         raise BridgeError('carrier', '载体方法名 %r 对应多个文件，拒绝猜测：%s' % (method_name, files))
     method_file, method_text = hits[0]
     refs = _parse_references(method_text)
-    script_ref = next((r for r in refs if r['type'].lower() == 'script'), None)
+    scripts = [r for r in refs if r['type'].lower() == 'script']
+    if len(scripts) != 1:
+        raise BridgeError('carrier', '载体必须且只能引用一个脚本')
+    script_ref = scripts[0]
     if not script_ref or not script_ref['guid']:
         raise BridgeError('carrier', '方法 %r 没有 Script 引用：%s' % (method_name, method_file))
     script_file = db / (script_ref['guid'] + '.xscr')
@@ -107,6 +97,8 @@ def discover_carrier(method_name: str, db_dir: str | Path | None = None) -> Carr
         raise BridgeError('carrier', '方法引用的脚本文件不存在：%s' % script_file)
     script_text = _read_text(script_file)
     ws_ref = next((r for r in _parse_references(script_text) if r['type'].lower() == 'worktableworkspace'), None)
+    if script_text.count('<WorklistPath>') != 1:
+        raise BridgeError('carrier', '载体必须且只能绑定一个工作单')
     wl_raw = _first_tag(script_text, 'WorklistPath')
     wl_path = None
     if wl_raw:
@@ -235,25 +227,6 @@ def normalize_rack_types(gwl_path: Path, deck_path: Path):
     return out, notes
 
 
-def _env() -> dict:
-    env = os.environ.copy()
-    env['PYTHONUTF8'] = '1'
-    env['PYTHONIOENCODING'] = 'utf-8'
-    return env
-
-
-def _tail(text: str, n: int = 20) -> str:
-    lines = [x for x in (text or '').splitlines() if x.strip()]
-    return '\n'.join(lines[-n:])
-
-
-def _tail_file(path: Path, n: int = 20) -> str:
-    try:
-        return _tail(_read_text(path), n)
-    except OSError:
-        return ''
-
-
 def generate_worklist(text: str, deck_path: Path, run_dir: Path):
     if str(MCP_DIR) not in sys.path:
         sys.path.insert(0, str(MCP_DIR))
@@ -320,37 +293,6 @@ def _unique_run_dir(parent: Path) -> Path:
     return candidate
 
 
-def _run_ps(script: Path, args: list[str], timeout: int | None = None):
-    cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)] + args
-    return subprocess.run(
-        cmd, cwd=str(ROOT), env=_env(), text=True, capture_output=True,
-        encoding='utf-8', errors='replace', timeout=timeout,
-    )
-
-
-def fluent_process_running() -> bool:
-    r = subprocess.run(
-        ['powershell.exe', '-NoProfile', '-Command',
-         'if (Get-Process SystemSW -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }'],
-        cwd=str(ROOT), env=_env(), text=True, capture_output=True,
-        encoding='utf-8', errors='replace', timeout=20,
-    )
-    return r.returncode == 0
-
-
-def ensure_sim(run_dir: Path) -> Path:
-    log = run_dir / 'ensure_sim.log'
-    r = _run_ps(
-        START_SIM_PS1,
-        ['-LogPath', str(log), '-TimeoutSec', '180'],
-        timeout=220,
-    )
-    if r.returncode != 0:
-        detail = _tail_file(log) or _tail((r.stdout or '') + (r.stderr or ''), 20)
-        raise BridgeError('start', 'FluentControl 仿真启动/就绪失败。\n%s' % detail)
-    return log
-
-
 def _state_sequence(evidence: dict) -> list[str]:
     out = []
     for item in evidence.get('states') or []:
@@ -412,7 +354,7 @@ def _print_human(result: dict) -> None:
                 print('  ...（共 %d 行，完整内容见预览文件）' % len(lines))
         if not result.get('dry_run'):
             run = result.get('run') or {}
-            if run.get('run_clicked'):
+            if run.get('run_finished'):
                 warns = '（有警告）' if run.get('run_finished_with_warnings') else ''
                 print('运行: 成功%s | 最终状态 %s' % (warns, run.get('final_state')))
                 seq = result.get('state_sequence') or []
@@ -449,13 +391,7 @@ def _print_human(result: dict) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    epilog = (
-        '示例：\n'
-        '  python tools\\fluent_run.py "从 300ml SBS[001] 取 25 µL 到 96 Deep Well 2mL U bottom[001] 的 A1，1 通道"\n'
-        '  python tools\\fluent_run.py "..." --mode real\n'
-        '  python tools\\fluent_run.py "..." --dry-run\n'
-        '  python tools\\fluent_run.py --list-profiles\n'
-    )
+    epilog = '先 --dry-run，核对后启动 fluent_host.py --preview 预览目录，再显式 --mode sim。'
     ap = argparse.ArgumentParser(
         description='一句中文 -> FluentControl 工作单 -> 载体方法 -> 运行 -> 审计回读。',
         epilog=epilog,
@@ -465,11 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--profile', help='台面 profile 名称（默认取 profiles.json 中的 default）')
     ap.add_argument('--deck', help='覆盖 profile 里的台面 JSON 路径')
     ap.add_argument('--method', help='覆盖 profile 里的载体方法名')
-    ap.add_argument('--mode', choices=['sim', 'real'], help='sim 或 real（默认取 profile 的 mode）')
+    ap.add_argument('--mode', choices=['sim', 'real'], help='执行须显式指定 sim，当前 API 版本不开放 real')
     ap.add_argument('--dry-run', action='store_true', help='只生成并校验工作单，不动 FluentControl')
-    ap.add_argument('--no-start', action='store_true', help='仿真模式下不自动启动 FluentControl')
+    ap.add_argument('--no-start', action='store_true', help='兼容旧参数，API 服务始终不自动启动 FluentControl')
     ap.add_argument('--json', action='store_true', help='只向 stdout 输出一个 JSON 结果（过程信息走 stderr）')
-    ap.add_argument('--timeout', type=int, default=300, help='驱动每一步的超时时间（秒，默认 300）')
+    ap.add_argument('--timeout', type=int, default=300, help='本轮 API 总超时时间（秒，默认 300）')
     ap.add_argument('--out-dir', default=str(DEFAULT_OUT_DIR), help='每次运行的证据目录根')
     ap.add_argument('--list-profiles', action='store_true', help='列出可用 profile 后退出')
     return ap
@@ -537,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         deck_raw = args.deck or profile.get('deck')
         method = args.method or profile.get('method')
         mode = args.mode or profile.get('mode') or 'sim'
+        if not args.dry_run and args.mode != 'sim':
+            raise BridgeError('mode', '本阶段只开放显式 --mode sim，真机未放行。')
         if not deck_raw:
             raise BridgeError('config', 'profile %r 没有 deck 路径' % pname)
         if not method:
@@ -592,55 +530,31 @@ def main(argv: list[str] | None = None) -> int:
         preview = run_dir / 'nlrun_normalized.gwl'
         preview.write_text('\n'.join(norm_lines) + '\n', encoding='utf-8', newline='\n')
         result['worklist_lines'] = norm_lines
+        from .session import fingerprint, save
+        save(run_dir / 'inputs.json', fingerprint(request, preview))
 
         if args.dry_run:
             result.update(ok=True, stage='dry-run', error=None)
             _emit(result, args.json)
             return 0
 
-        say('[2/3] 检查 FluentControl 状态...')
-        if mode == 'sim' and not args.no_start:
-            say('      确保仿真软件已启动并就绪...')
-            result['start_log'] = str(ensure_sim(run_dir))
-        else:
-            if not fluent_process_running():
-                hint = '先启动 FluentControl，或在仿真模式下去掉 --no-start。'
-                if mode == 'real':
-                    hint = '真机模式需要先在已连接仪器的 FluentControl 主机上启动并切到 real 模式；本命令不会自动启动真机软件。'
-                raise BridgeError('preflight', 'FluentControl 未运行。' + hint)
-
-        if target.exists():
-            prev = run_dir / 'previous_worklist.gwl'
-            shutil.copyfile(target, prev)
-        target.write_text('\n'.join(norm_lines) + '\n', encoding='utf-8', newline='\n')
-        say('      工作单写入 %s' % target)
-
-        say('[3/3] 准备并执行载体方法 %s（mode=%s）...' % (method, mode))
+        say('[2/3] 提交给本机常驻 V2 仿真服务...')
+        from .resident import submit
         evidence = run_dir / 'evidence.json'
-        ps = _run_ps(
-            DRIVE_PS1,
-            ['-MethodName', method, '-Mode', mode, '-EvidencePath', str(evidence),
-             '-TimeoutSec', str(args.timeout), '-WorklistPath', str(target)],
-            timeout=max(60, args.timeout + 120),
-        )
-        (run_dir / 'driver.log').write_text(
-            (ps.stdout or '') + (ps.stderr or ''), encoding='utf-8')
-        if not evidence.is_file():
-            raise BridgeError(
-                'run',
-                '驱动没有生成证据文件（exit %s）。\n%s'
-                % (ps.returncode, _tail((ps.stdout or '') + (ps.stderr or ''), 20)),
-            )
         try:
-            data = json.loads(_read_text(evidence))
-        except Exception as ex:
-            raise BridgeError('evidence', '证据 JSON 无法解析：%s' % ex)
+            data = submit(run_dir, args.timeout)
+        except (OSError, ValueError, KeyError) as exc:
+            raise BridgeError('api', '未获得有效回执，请核对本轮记录，禁止自动重发。%s' % exc)
+        say('[3/3] 读取本轮状态和审计...')
         result['evidence'] = str(evidence)
         result['run'] = {
             'method': data.get('method'),
             'mode_expected': data.get('mode_expected'),
             'instrument_mode_ui': data.get('instrument_mode_ui'),
             'final_state': data.get('final_state'),
+            'driver': data.get('driver'),
+            'run_requests': data.get('run_requests'),
+            'timings_ms': data.get('timings_ms'),
             'run_clicked': data.get('run_clicked'),
             'run_finished': data.get('run_finished'),
             'run_finished_with_warnings': data.get('run_finished_with_warnings'),
@@ -650,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
         result['audit_lines'] = _key_audit_lines(data.get('audit_new_lines') or [])
         result['state_sequence'] = _state_sequence(data)
         result['audit_file'] = data.get('audit_file')
-        if data.get('ok'):
+        if data.get('ok') is True and data.get('audit_verified') is True:
             result.update(ok=True, stage='done', error=None)
             _emit(result, args.json)
             return 0

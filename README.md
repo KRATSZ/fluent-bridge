@@ -1,10 +1,10 @@
 # fluent-bridge
 
-**已验证的实验只需一次总授权，AI 可以连续完成多轮移液、搬板、读板、回板和配方反算。** 两台控制电脑各用本机命令，同一块板顺序交接。Python 3.10+，仅标准库。
+**当前开发分支只开放 Fluent 预览和原厂仿真。** [API V2 常驻服务](docs/api_v2.md) 仍待原厂仿真验收，真机入口关闭。下文 L2 描述已验证闭环的放权条件。两台控制电脑各用本机命令，同一块板顺序交接。Python 3.10+，仅标准库。
 
 | 在哪台电脑运行 | 入口 | 负责什么 |
 |---|---|---|
-| FluentControl 主机 | [fluent_run.py](tools/fluent_run.py) · [guard.py](tools/fluent_bridge/guard.py) · [gwl_fast.py](tools/fluent_bridge/gwl_fast.py) | 中文指令生成 GWL，API V2 准备方法，UI 自动化运行并回读审计。独立弹窗门禁和多通道工作单预览 |
+| FluentControl 主机 | [fluent_run.py](tools/fluent_run.py) · [guard.py](tools/fluent_bridge/guard.py) · [gwl_fast.py](tools/fluent_bridge/gwl_fast.py) | 中文指令生成 GWL，本机常驻 V2 执行仿真并回读审计，仪器模式只读核验。独立弹窗门禁和多通道工作单预览 |
 | 星磐总控主机 | [synpan_run.py](tools/synpan_run.py) | 本机回环选岛、物料登记、冻结工艺下单、卡板恢复、原始 XML 校验 |
 | AI 操作员 | [AGENTS.md](AGENTS.md) · [PROMPT.md](PROMPT.md) · [Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md) | 分级、交接、核对证据。[故障排查](skills/biofoundry-fluent-synpan-loop/references/PITFALLS_AND_RECOVERY.md) · [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md) |
 
@@ -59,7 +59,7 @@ if (!(Test-Path tools/synpan_bridge/site.local.json)) { Copy-Item tools/synpan_b
 - **星磐** 保持本机桥已登录，按 [站点模板](tools/synpan_bridge/site.example.json) 填工作岛、两台设备、两个位置的 ID、显示名和别名、物料 ID、名称及类型。`3-1` 为交出，`4-1` 为返回。`documents_dir` 指向该读板仪独立的本地 XML 目录，证据目录放在它外面。`known_empty_sha256` 填已知旧空板哈希数组，核实无历史样本时可填 `[]`。不把凭据放进 URL。
 - **工艺冻结** 由操作员选定已审阅的单板读数订单，填 `reference_order_no` 和 `frozen_craft_sha256`。从已审阅的 `craftSnapshot` 本身离线算摘要，方法见 [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md#冻结工艺)。不得把未知订单的回显直接设为可信值。
 
-**3. Fluent 先预演，再仿真，最后才是真机。** 逐行核对结果。先由操作员在 FluentControl 登录并进入 `EditMode`。
+**3. Fluent 先预演，再接入常驻仿真宿主。** 逐行核对结果。先由操作员在 FluentControl 登录并进入 `EditMode`。
 
 ```powershell
 python tools/fluent_run.py --list-profiles
@@ -67,15 +67,7 @@ $text = (Get-Content tools/fluent_bridge/profiles.local.json -Raw -Encoding UTF8
 python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json
 ```
 
-核对 `summary`、`worklist_lines` 和 `worklist_preview`。按 [L1 / L2 / L3 约定](AGENTS.md) 执行。显式指定模式，省略 `--dry-run` 时会按所选模式执行。
-
-| 步骤 | 命令 |
-|---|---|
-| 生成只读弹窗检查脚本 | `python tools/fluent_bridge/guard.py --print-status-ps` |
-| 原厂仿真 | `python tools/fluent_run.py "$text" --profile my_fluent --mode sim --json` |
-| 仿真通过，已核实授权、初始化、真机模式、板位和吸头 | `python tools/fluent_run.py "$text" --profile my_fluent --mode real --json` |
-
-L2 可处理完整可读的常规弹窗。组件启动点 `OK`，TouchTools 核实剩余支数后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留原吸头计数。`guard.py` 输出 `autonomy_level`，只判定当前快照，不执行点击。操作后 `SystemSW` 消失、换进程或出现 `Error` 一律 `FAILED`。
+核对 `summary`、`worklist_lines` 和 `worklist_preview`。按[常驻服务说明](docs/api_v2.md)在同一交互桌面用 `python tools/fluent_host.py --preview "$preview"` 固定本次预览，再从原终端显式提交 `--mode sim`。入口不自动启动 FluentControl，不回退到旧 UI 驱动。弹窗默认只记录，未核实的请求停下。
 
 完整快照、弹窗判定和操作后验收命令见 [PROMPT](PROMPT.md#弹窗与动作后检查)。现有载体入口覆盖单通道 LiHa/FCA。`gwl_fast.py` 输出候选工作单，不会自动接入载体。搬板、回板须走现场已验证的独立方法。这里没有远程执行服务或夹爪指令。
 

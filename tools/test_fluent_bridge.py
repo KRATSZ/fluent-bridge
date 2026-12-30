@@ -45,8 +45,8 @@ def main() -> int:
         skipped.append(name)
 
     check('bridge entry files exist',
-          all(p.is_file() for p in (cli.DRIVE_PS1, cli.START_SIM_PS1, cli.PKG_DIR / 'prepare_call.ps1')),
-          'drive/start/prepare scripts')
+          all((cli.PKG_DIR / f).is_file() for f in ('api_worker.ps1', 'ApiSession.cs', 'resident.py')),
+          'API V2 worker and resident host')
     if cli.EXAMPLE_PROFILES_PATH.is_file():
         try:
             ex = json.loads(cli._read_text(cli.EXAMPLE_PROFILES_PATH))

@@ -1,26 +1,8 @@
-# -*- coding: utf-8 -*-
-"""FluentControl 仿真 live 回归：按当前 profile 的 smoke_tests 跑几条最小配方。
-
-只允许 Simulated 模式；CLI 会在软件未启动时自动拉起仿真。
-    python tools/test_fluent_bridge_live.py
-
-先在 tools/fluent_bridge/profiles.local.json 的当前 profile 里配置 smoke_tests，例如：
-    "smoke_tests": [
-      {"name": "water_10ul",
-       "text": "从 你的源耗材[001] 取 10 µL 到 你的目标耗材[001] 的 A1，1 通道",
-       "volume_ul": 10.0, "source": "你的源耗材[001]", "dest": "你的目标耗材[001]"}
-    ]
-
-每条有效配方都检查：CLI 返回 0、evidence 为 ok、运行到 RunModeRunFinished 并回 EditMode、
-审计出现 LoadWorklist、生成的工作单体积/源/目标与 smoke_tests 一致。
-最后跑一次 --mode real 保护测试：界面仍是 Simulated 时必须在 mode 阶段拒绝执行。
-没有 profile 配置或 smoke_tests 时本脚本直接 SKIP（退出 0），方便公开仓库在无机器的环境里使用。
-"""
+"""仅在已启动常驻仿真服务后测试对应的一条已预览 smoke_test。不会调用 real。"""
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -99,7 +81,10 @@ def main() -> int:
 
     report = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'profile': profile_name, 'cases': []}
     failures = 0
-    last_valid = None
+
+    if len(cases) != 1:
+        print("Select one reviewed smoke test for the pinned host.")
+        return 2
     for c in cases:
         print('=' * 78)
         print('CASE', c.get('name') or c.get('text', '')[:40])
@@ -133,43 +118,6 @@ def main() -> int:
             'evidence': data.get('evidence'),
             'run_dir': data.get('run_dir'),
         })
-        last_valid = data
-
-    if failures == 0:
-        # 上一条仿真运行成功，说明界面仍是 Simulated；此时 --mode real 必须在 mode gate 被挡住。
-        print('=' * 78)
-        print('CASE real_mode_guard')
-        guard_text = cases[0]['text']
-        r, data = _run_cli([guard_text, '--profile', profile_name, '--mode', 'real', '--json'])
-        errs = []
-        if r.returncode == 0:
-            errs.append('guard exited 0')
-        if not isinstance(data, dict):
-            errs.append('stdout is not JSON')
-        else:
-            if data.get('ok') is not False:
-                errs.append('guard ok=%r' % data.get('ok'))
-            if data.get('stage') != 'mode':
-                errs.append('stage=%r' % data.get('stage'))
-            run = data.get('run') or {}
-            if run.get('run_clicked') is not False:
-                errs.append('run_clicked=%r' % run.get('run_clicked'))
-            if not data.get('evidence') or not Path(data['evidence']).is_file():
-                errs.append('evidence missing')
-        ok = not errs
-        print('%-4s %-26s %s' % ('PASS' if ok else 'FAIL', 'real_mode_guard', '; '.join(errs) or 'blocked before run'))
-        report['real_mode_guard'] = {'ok': ok, 'errors': errs, 'result': data,
-                                     'stderr_tail': r.stderr.strip().splitlines()[-2:] if r.stderr.strip() else []}
-        if not ok:
-            failures += 1
-        # 保护测试没有执行方法，但会写工作单；放回最后一个有效工作单，保持载体路径和上次运行一致。
-        try:
-            if last_valid and last_valid.get('worklist_preview') and last_valid.get('worklist_target'):
-                shutil.copyfile(last_valid['worklist_preview'], last_valid['worklist_target'])
-                report['worklist_restored_from'] = last_valid['worklist_preview']
-        except OSError as ex:
-            report['worklist_restore_error'] = str(ex)
-
     report['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
     report['failures'] = failures
     REPORT.parent.mkdir(parents=True, exist_ok=True)

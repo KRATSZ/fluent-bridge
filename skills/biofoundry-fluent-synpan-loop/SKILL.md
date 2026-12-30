@@ -23,7 +23,7 @@ description: Plan, run and verify FluentControl API V2 worklists and Synpan plat
 ## 执行顺序
 
 1. **检查 Fluent**　核对模式、初始化、门、板位、吸头、本机原厂帮助和日志。按 [弹窗与动作后检查](../../PROMPT.md#弹窗与动作后检查) 采集前后快照。正文完整、目标按钮唯一且 `guard.py` 返回 `ALLOW` 和 `L2_AUTO_ALLOW` 时，组件启动点 `OK`，TouchTools 核实余量后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留计数。工具只判定。进程退出、换 PID 或出现 `Error` 均为 `FAILED`。
-2. **移液和搬板**　`python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json` 预览。用 `--mode sim` 替换 `--dry-run` 做原厂仿真。核实回到 EditMode、新增审计含 `LoadWorklist` 和 `Run finished successfully.` 且无 Error/Fatal。满足对应等级条件后才用 `--mode real`。用已验证的独立方法搬板。多通道候选另行仿真，见 [提速指南](references/SPEEDUP_GUIDE.md)。
+2. **移液和搬板**　`python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json` 预览。按[常驻服务说明](../../docs/api_v2.md)固定预览并启动宿主，用 `--mode sim` 替换 `--dry-run` 做原厂仿真。核实回到 EditMode、新增审计含 `LoadWorklist` 和 `Run finished successfully.` 且无 Error/Fatal。本分支未开放真机，禁止回退到旧驱动。多通道候选另行仿真，见 [提速指南](references/SPEEDUP_GUIDE.md)。
 3. **交给星磐**　实物已到 `3-1`、`4-1` 空、机械臂已退出，L2 执行 `python tools/synpan_run.py run --execute --auto-sync --json`。选岛并核对冻结工艺，登记还在 `4-1` 且 `3-1` 空时才同步，确认 `resourcePosition` 占位后下单、轮询并校验 XML。预演去掉 `--execute`。
 4. **验收和回板**　检查本次 `cycle-ledger.json` 和 `report.json`。任务 8、设备 free、零运行和预留、板在 `4-1` 且实物相符后交还 Fluent 回板。离线复核用 `python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --since-ns "$since" --json`。核对任务、波长、Cycle、空 Errors/Warnings、历史哈希和 96/96 Measured。只有有效读数才能离线反算下一轮配方并继续。缺本次证据只报“已修改未验证”。
 5. **异常分支**　超时查账本，禁止重发。仅当唯一读板报错步骤的 `stepInfo` 明确是 `FormatException`、`输入字符串的格式不正确` 或 `OVER` 等纯解析异常，L2 可用 `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` 一次退板。复核第 4 步的板位与设备。最终报告写明异常、饱和孔和 `measurement_verified=false`，停止用该读数反算。其他情况按 [故障恢复](references/PITFALLS_AND_RECOVERY.md) 处理。

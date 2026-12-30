@@ -69,52 +69,10 @@ if (!(Test-Path tools/fluent_bridge/profiles.local.json)) { Copy-Item tools/flue
 
 `profiles.local.json` 已加入 `.gitignore`。`smoke_tests` 是 `tools/test_fluent_bridge_live.py` 使用的仿真检查配方。
 
-## 4. 软件状态
+## 4. 原厂仿真
 
-- 在 Windows 主机上启动 FluentControl，并进入 `EditMode`。
-- 真机运行前，由人把仪器连接好并切到 **real** 模式。
-- 本桥接不会自动启动 real 模式，也不会处理登录窗口；请先完成登录/进入主界面。
-- 保持 Windows 处于已登录、桌面未锁定的交互会话，界面自动化依赖这一点。
-- 仿真模式下桥接可以自动启动 FluentControl；真机模式要求软件已经开着。
+本分支仅开放预览和仿真。确认仪器为 Simulated、应用为 EditMode 且没有未决任务。按[常驻服务说明](api_v2.md)核对上轮终态、启动宿主和提交预览。请保持交互桌面和 FluentControl 常开。仿真可能影响吸头计数，后续真机验收前需重新核实实物。
 
-## 5. 先预演，再原厂仿真，最后才是真机
+## 5. 验收与边界
 
-```powershell
-# 只生成并检查工作单，不按 Run
-python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --dry-run
-
-# 核对工作单和参数后在原厂仿真模式执行
-python tools\fluent_run.py "从 YOUR_SOURCE[001] 取 50 µL 到 YOUR_DEST[001] 的 A1，1 通道" --profile my_fluent --mode sim --json
-```
-
-先按 [弹窗与动作后检查](../PROMPT.md#弹窗与动作后检查) 采集快照。确认本站允许示例体积，且同一方法和工作单已通过本次原厂仿真。按 [L1 首跑约定](../AGENTS.md) 逐项核实，清水闭环通过一次后可升 L2。
-
-- 源/目标耗材实例名与台面一致；体积、孔位、通道数正确。
-- 源槽/源板有足够液体，目标孔不会溢出。
-- 枪头盒类型、盒位和余量正确，废液槽位置正确。
-- FluentControl 已连接真机、在 real 模式和 `EditMode`，当前没有别的运行或准备任务。
-- 急停位置清楚，先从小体积水转移开始。
-
-经操作员确认后，按 [README](../README.md) 单独运行 `--mode real` 命令。仿真可能影响运行工作区的吸头计数，切换真机前重新核实实物。
-
-## 6. 验收证据
-
-每次运行写入 `out\fluent_bridge\<时间戳>\`。主要看：
-
-- `result.json`：桥接结果摘要；成功时 `ok=true`。
-- `evidence.json`：
-  - `run_clicked`：是否真正点击了 Run；
-  - `run_finished` 和 `final_state`：是否到达 `RunModeRunFinished`；
-  - `states` / `state_sequence`：是否从 `EditMode` 开始并回到 `EditMode`；
-  - `audit_new_lines`：应包含 `LoadWorklist` 和执行状态；
-  - `run_finished_with_warnings`：完成但有警告。
-- `prepare_call.log`、`driver.log`：准备和驱动阶段日志。
-- 失败时看 `stage`、`error` 以及对应运行目录。桥接不会自动重试真机命令。
-
-旧驱动可能自动选择 Recovery Point 的 `Keep Previous`。若有未处置的恢复点，先停下核查。独立 `guard.py` 不会拦截驱动内部按钮。出现 `Error`、`SystemSW` 退出或重启时，即使生成回执也要判 `FAILED`。
-
-## 7. 当前边界
-
-- 只支持单通道 LiHa/FCA 的 `Load Worklist` 执行；MCA96/MCA384、RGA/夹爪、初始化/回零、洗站等动作尚未接入。
-- UI 驱动依赖 FluentControl 3.7.12 英文界面的元素名；其他版本或语言包需要重新核对。
-- 第一次接入真机时，建议按 [README](../README.md) 的 `--dry-run` 和最小水转移顺序逐项验收。
+查看当次运行目录的 `inputs.json`、`evidence.json` 和 `result.json`。按[验收说明](api_v2.md#执行与验收)复核方法、工作单、模式、状态、弹窗和增量审计。此路径没有接入机械臂、回零或洗站。真机验收和后续闭环须另按 [L1/L2/L3](../AGENTS.md) 执行。

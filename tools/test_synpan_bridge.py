@@ -363,7 +363,7 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(result["after"]["registered_site"], "4-1")
         self.assertEqual(result["measurement"]["measured"], 96)
         self.assertTrue((self.out / "measurement.xml").is_file())
-        self.assertEqual(json.loads((self.out / "cycle-ledger.json").read_text()), result)
+        self.assertEqual(json.loads((self.out / "cycle-ledger.json").read_text(encoding="utf-8")), result)
 
     def test_auto_sync_does_not_change_correct_registration(self):
         result = self.command(auto_sync=True, execute=True)
@@ -495,7 +495,7 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(self.bridge.sent, [c.ADD, c.EXAMINE, c.DEPLOY, c.START])
         self.assertEqual(result["writes"][-1]["state"], "sending")
-        self.assertIn("taskId", json.loads((self.out / "cycle-ledger.json").read_text()))
+        self.assertIn("taskId", json.loads((self.out / "cycle-ledger.json").read_text(encoding="utf-8")))
 
     def test_explicit_start_fallback(self):
         self.bridge.start_failure = c.UnsupportedRoute("method unavailable")
@@ -553,7 +553,7 @@ class CycleTests(unittest.TestCase):
                 self.assertEqual(result["after"]["registered_site"], "4-1")
                 self.assertFalse(result["measurement_verified"])
                 self.assertNotIn("measurement", result)
-                self.assertEqual(json.loads((self.out / "report.json").read_text()), result)
+                self.assertEqual(json.loads((self.out / "report.json").read_text(encoding="utf-8")), result)
 
     def test_auto_parse_preview_and_manual_execute_without_step(self):
         self.bridge.stuck()

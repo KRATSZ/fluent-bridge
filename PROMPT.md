@@ -2,7 +2,7 @@
 
 从本仓库根目录工作。先读 [AGENTS.md](AGENTS.md) 和 [闭环 Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md)。[README](README.md) 提供配置、变量和命令表。遇到异常查 [故障与恢复](skills/biofoundry-fluent-synpan-loop/references/PITFALLS_AND_RECOVERY.md)，优化工作单或核对快照查 [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md)。
 
-目标是按授权完成多轮闭环，用本次原始 XML 验收读数。两个软件各用自己的本地会话。不要远程暴露星磐回环服务。站点值只读本机 `*.local.json`，现场文件和日志留在本地。
+本开发分支按[常驻服务说明](docs/api_v2.md)只做 Fluent 预览和仿真，禁止另行调用旧驱动。闭环目标是按授权完成多轮闭环，用本次原始 XML 验收读数。两个软件各用自己的本地会话。不要远程暴露星磐回环服务。站点值只读本机 `*.local.json`，现场文件和日志留在本地。
 
 ## 有序放权
 
@@ -62,7 +62,7 @@ python tools/fluent_bridge/guard.py --before out/before.json --after out/after.j
 |---|---|---|
 | 预览 | `python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json` | `ok=true`，核对 `summary`、`worklist_lines` 和 `worklist_preview` |
 | 原厂仿真 | `python tools/fluent_run.py "$text" --profile my_fluent --mode sim --json` | 运行完成、回到 EditMode、审计无错误，重新核对实物吸头余量 |
-| 真机移液 | `python tools/fluent_run.py "$text" --profile my_fluent --mode real --json` | 核对 `run_clicked`、`run_finished`、`LoadWorklist` 和警告。用已验证的独立方法搬板到 3-1，核实 4-1 空、机械臂已退出 |
+| 真机移液 | 本分支关闭 | 等待同版原厂仿真和 L1 验收 |
 | L1 星磐预演 | `python tools/synpan_run.py run --auto-sync --json` | 如有 `sync_material`，先核实实物，单独预演 `sync-material --target 3-1` 并逐步确认执行 |
 | L2 星磐调度 | `python tools/synpan_run.py run --execute --auto-sync --json` | 选岛、核验冻结工艺。登记在 4-1 且 3-1 空才同步并回读 `resourcePosition`。下单、轮询、校验原始 XML |
 | 离线复核 | `python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --since-ns "$since" --json` | 原始 XML 本轮有效，96 孔全部 Measured，无 OVER |

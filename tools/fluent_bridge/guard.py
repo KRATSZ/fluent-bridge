@@ -220,7 +220,10 @@ def _simulation(evidence):
     lines = "\n".join(evidence.get("audit_new_lines", []))
     return (evidence.get("ok") is True and evidence.get("mode_expected") == "sim"
             and "Simulated" in str(evidence.get("instrument_mode_ui"))
-            and evidence.get("run_clicked") is True and evidence.get("run_finished") is True
+            and ((evidence.get("driver") == "api-v2" and evidence.get("run_requests") == 1
+                  and evidence.get("audit_verified") is True and evidence.get("run_clicked") is False)
+                 or ("driver" not in evidence and evidence.get("run_clicked") is True))
+            and evidence.get("run_finished") is True
             and evidence.get("run_finished_with_warnings") is False
             and evidence.get("final_state") == "RunModeRunFinished"
             and states[:1] == ["EditMode"] and "RunModeRunFinished" in states and states[-1] == "EditMode"
@@ -266,7 +269,7 @@ def main(argv=None):
     p.add_argument("--allow-red-action", action="store_true", help="only after explicit L3 approval")
     p.add_argument("--reason")
     proof = p.add_mutually_exclusive_group()
-    proof.add_argument("--sim-evidence", type=Path, help="current drive.ps1 evidence.json")
+    proof.add_argument("--sim-evidence", type=Path, help="current simulation evidence.json")
     proof.add_argument("--xml-report", type=Path, help="current run or freshness-checked verify-xml JSON")
     args = p.parse_args(argv)
     if args.print_status_ps:
