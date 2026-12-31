@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -258,8 +259,26 @@ class TransportTests(unittest.TestCase):
             c.snapshot_hash({})
 
 
+class PollClock:
+    """Advance polling deadlines on sleep only. XML freshness uses real file time."""
+    time_ns = staticmethod(time.time_ns)
+
+    def __init__(self):
+        self.elapsed = 0.0
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+
 class CycleTests(unittest.TestCase):
     def setUp(self):
+        # A Windows monotonic tick can exceed the entire 10 ms test deadline.
+        clock = patch.object(c, "time", PollClock())
+        clock.start()
+        self.addCleanup(clock.stop)
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.folder = Path(td.name)
@@ -363,7 +382,7 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(result["after"]["registered_site"], "4-1")
         self.assertEqual(result["measurement"]["measured"], 96)
         self.assertTrue((self.out / "measurement.xml").is_file())
-        self.assertEqual(json.loads((self.out / "cycle-ledger.json").read_text()), result)
+        self.assertEqual(json.loads((self.out / "cycle-ledger.json").read_text(encoding="utf-8")), result)
 
     def test_auto_sync_does_not_change_correct_registration(self):
         result = self.command(auto_sync=True, execute=True)
@@ -495,7 +514,7 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(self.bridge.sent, [c.ADD, c.EXAMINE, c.DEPLOY, c.START])
         self.assertEqual(result["writes"][-1]["state"], "sending")
-        self.assertIn("taskId", json.loads((self.out / "cycle-ledger.json").read_text()))
+        self.assertIn("taskId", json.loads((self.out / "cycle-ledger.json").read_text(encoding="utf-8")))
 
     def test_explicit_start_fallback(self):
         self.bridge.start_failure = c.UnsupportedRoute("method unavailable")
@@ -553,7 +572,7 @@ class CycleTests(unittest.TestCase):
                 self.assertEqual(result["after"]["registered_site"], "4-1")
                 self.assertFalse(result["measurement_verified"])
                 self.assertNotIn("measurement", result)
-                self.assertEqual(json.loads((self.out / "report.json").read_text()), result)
+                self.assertEqual(json.loads((self.out / "report.json").read_text(encoding="utf-8")), result)
 
     def test_auto_parse_preview_and_manual_execute_without_step(self):
         self.bridge.stuck()
@@ -615,12 +634,28 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(self.command("recover-skip", task_id="active", execute=True)["ok"])
         self.assertFalse(self.bridge.sent)
 
+    def test_task_timeout_before_completion(self):
+        self.bridge.stuck()
+
+        def stay_running(path, data):
+            if path == c.SKIP:
+                self.bridge.ticks = 0
+            return data
+
+        self.bridge.hook = stay_running
+        result = self.command("recover-skip", task_id="active", step_id="step", execute=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["task_statuses"], [3])
+        self.assertIn("task timeout", result["error"])
+        self.assertEqual(self.bridge.sent, [c.SKIP])
+
     def test_finished_but_not_returned(self):
         self.bridge.stuck()
         self.site["task_timeout_s"] = 0.01
         self.bridge.hook = lambda p, d: [dict(row, positionOccupancyStatus=None) for row in d] if p == c.SITES else d
         result = self.command("recover-skip", task_id="active", step_id="step", execute=True)
         self.assertFalse(result["ok"])
+        self.assertEqual(result["task_statuses"], [3, 8])
         self.assertIn("unconfirmed", result["error"])
         self.assertEqual(self.bridge.sent, [c.SKIP])
 

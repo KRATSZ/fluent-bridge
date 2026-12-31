@@ -1,0 +1,13 @@
+{
+  "ssh_host": "YOUR_CAMERA_HOST",
+  "ffmpeg": "D:\\Program Files (x86)\\EVCapture\\ffmpeg.exe",
+  "video_size": "1920x1080",
+  "cameras": {
+    "cam1": "video=@device_pnp_YOUR_CAM1_DEVICE_PATH",
+    "cam2": "video=@device_pnp_YOUR_CAM2_DEVICE_PATH"
+  },
+  "crops": {
+    "deck": [0, 420, 1150, 660],
+    "hotels": [1020, 120, 900, 720]
+  }
+}

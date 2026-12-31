@@ -167,15 +167,190 @@ def _norm(s: str) -> str:
     return ''.join(ch for ch in (s or '').lower() if ch.isalnum())
 
 
-def match_name(token: str, instances: List[Dict]) -> Optional[Dict]:
-    """token -> instance (exact, then containment, then best token overlap)."""
+# ------------------------------------------------------------------ 台面别名
+# 用户不必背原厂怪物名称：先用常见中文说法找到台面上**唯一**的同类耗材。
+# 值为类别键，由 _category_candidates 解析；同名多实例时绝不静默猜，直接报歧义。
+BUILTIN_ALIASES = {
+    '墨水槽': 'trough', '槽板': 'trough', '12槽': 'trough', '十二槽': 'trough',
+    '试剂槽': 'trough', '水槽': 'trough', 'trough': 'trough',
+    '96孔板': 'plate96', '孔板': 'plate96', '平底板': 'plate96', '目标板': 'plate96',
+    '微孔板': 'plate96', '反应板': 'plate96', 'plate': 'plate96',
+    '深孔板': 'deep', '深孔': 'deep', 'deep well': 'deep', 'deepwell': 'deep',
+    '废液槽': 'waste', '废液': 'waste', 'waste': 'waste',
+}
+
+
+class AliasError(ValueError):
+    """别名匹配失败（歧义或多实例）：必须明确报错，不能静默挑一个。"""
+
+    def __init__(self, message: str, candidates=None, token: str = ''):
+        super().__init__(message)
+        self.candidates = list(candidates or [])
+        self.token = token
+
+
+def _inst_blob(inst: Dict) -> str:
+    parts = [inst.get('name') or '', str(inst.get('functional_group') or ''),
+             str(inst.get('mesh_name') or '')]
+    lb = inst.get('labware')
+    if isinstance(lb, dict):
+        for key in ('name', 'object_name', 'model', 'type', 'label'):
+            if lb.get(key):
+                parts.append(str(lb[key]))
+    elif isinstance(lb, str):
+        parts.append(lb)
+    return ' '.join(parts).lower()
+
+
+def _inst_height(inst: Dict) -> float:
+    try:
+        return float((inst.get('size') or [0, 0, 0])[2] or 0)
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+def _is_carrier(inst: Dict) -> bool:
+    return str(inst.get('functional_group') or '').lower().startswith('carrier.')
+
+
+def _is_trough(inst: Dict) -> bool:
+    if _is_carrier(inst):
+        return False
+    blob = _inst_blob(inst)
+    if 'waste' in blob or 'chute' in blob:
+        return False
+    return 'trough' in blob
+
+
+def _is_flat96(inst: Dict) -> bool:
+    if _is_carrier(inst):
+        return False
+    blob = _inst_blob(inst)
+    if any(tok in blob for tok in ('deep', 'trough', 'waste', 'chute', 'nest', 'diti')):
+        return False
+    if '96 well flat' in blob or '96wellflat' in blob:
+        return True
+    return '96' in blob and 'flat' in blob
+
+
+def _is_deep_well(inst: Dict) -> bool:
+    if _is_carrier(inst):
+        return False
+    blob = _inst_blob(inst)
+    if 'waste' in blob or 'chute' in blob or 'nest' in blob:
+        return False
+    return 'deep well' in blob or 'deepwell' in blob or ('deep' in blob and 'well' in blob)
+
+
+def _is_waste(inst: Dict) -> bool:
+    if _is_carrier(inst):
+        return False
+    blob = _inst_blob(inst)
+    if 'waste' not in blob and 'chute' not in blob:
+        return False
+    return _inst_height(inst) >= 40
+
+
+_CATEGORIES = {
+    'trough': _is_trough,
+    'plate96': _is_flat96,
+    'deep': _is_deep_well,
+    'waste': _is_waste,
+}
+
+
+def _category_candidates(category: str, instances: List[Dict]) -> List[Dict]:
+    pred = _CATEGORIES.get(category)
+    if pred is None:
+        return []
+    return [i for i in (instances or []) if isinstance(i, dict) and i.get('name') and pred(i)]
+
+
+def _builtin_category(token: str) -> Optional[str]:
+    nt = _norm(token)
+    if not nt:
+        return None
+    for key, cat in BUILTIN_ALIASES.items():
+        if _norm(key) == nt:
+            return cat
+    return None
+
+
+def _exact_instance(name: str, instances: List[Dict]) -> Optional[Dict]:
+    nn = _norm(name)
+    if not nn:
+        return None
+    for inst in instances or []:
+        if isinstance(inst, dict) and _norm(inst.get('name') or '') == nn:
+            return inst
+    return None
+
+
+def _labware_names(instances: List[Dict]) -> List[str]:
+    return [i['name'] for i in (instances or [])
+            if isinstance(i, dict) and i.get('name') and not _is_carrier(i)][:10]
+
+
+def _ambiguity(token: str, cands: List[Dict]) -> AliasError:
+    names = [c['name'] for c in cands]
+    return AliasError(
+        '别名「%s」在台面上匹配到 %d 个同类型耗材：%s；请直接写明要用的耗材实例名'
+        % (token, len(names), '、'.join(names)),
+        candidates=names, token=token)
+
+
+def _resolve_custom_alias(key: str, target, instances: List[Dict]) -> Dict:
+    if not isinstance(target, str) or not target.strip():
+        raise AliasError('自定义别名「%s」的目标必须是非空的台面实例名' % key, token=key)
+    inst = _exact_instance(target.strip(), instances)
+    if inst is None:
+        avail = _labware_names(instances)
+        raise AliasError(
+            '自定义别名「%s」指向的耗材「%s」不在台面上；台面可用实例：%s'
+            % (key, target, '、'.join(avail) if avail else '（未提供台面）'),
+            token=key)
+    return inst
+
+
+def _resolve_alias_mention(key: str, target, custom: bool, instances: List[Dict]) -> Optional[Dict]:
+    if custom:
+        return _resolve_custom_alias(key, target, instances)
+    cands = _category_candidates(target, instances)
+    if len(cands) > 1:
+        raise _ambiguity(key, cands)
+    return cands[0] if cands else None
+
+
+def match_name(token: str, instances: List[Dict], aliases: Optional[Dict[str, str]] = None) -> Optional[Dict]:
+    """token -> instance（自定义别名 > 精确实例名 > 内置别名 > 包含匹配）。
+
+    别名匹配到多个同类型耗材时抛 AliasError（列出候选），绝不静默挑一个。
+    """
     if not token:
         return None
     nt = _norm(token)
-    for i in instances:
-        if _norm(i['name']) == nt:
+    if not nt:
+        return None
+    # 1) profile 自定义别名（最高优先级）
+    for key, target in (aliases or {}).items():
+        if isinstance(key, str) and _norm(key) == nt:
+            return _resolve_custom_alias(key, target, instances)
+    # 2) 原有精确实例名匹配
+    for i in instances or []:
+        if _norm(i.get('name') or '') == nt:
             return i
-    cands = [i for i in instances if nt and (nt in _norm(i['name']) or _norm(i['name']) in nt)]
+    # 3) 内置中文/通用别名（仅当台面上同类唯一时才绑定）
+    cat = _builtin_category(token)
+    if cat:
+        cands = _category_candidates(cat, instances)
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1:
+            raise _ambiguity(token, cands)
+    # 4) 原有包含匹配兜底
+    cands = [i for i in (instances or [])
+             if nt and (_norm(i.get('name') or '') and
+                        (nt in _norm(i['name']) or _norm(i['name']) in nt))]
     if cands:
         return sorted(cands, key=lambda i: len(i['name']))[0]
     return None
@@ -319,9 +494,19 @@ def guess_type(inst: Dict) -> Tuple[str, str]:
 
 
 # ------------------------------------------------------------------ 解析
-def parse(text: str, instances: List[Dict]) -> Dict:
-    """一句话 -> 操作列表。外层负责"重复 N 次"，其余交给 _parse_impl。"""
-    rep = _parse_impl(text, instances)
+def parse(text: str, instances: List[Dict], aliases: Optional[Dict[str, str]] = None) -> Dict:
+    """一句话 -> 操作列表。外层负责"重复 N 次"，其余交给 _parse_impl。
+
+    aliases: profile 自定义别名（{用户说法: 台面实例名}），优先级最高。
+    别名歧义时返回只有 unparsed 与 fatal=True 的空操作报告，绝不静默挑一个。
+    """
+    try:
+        rep = _parse_impl(text, instances, aliases)
+    except AliasError as ex:
+        rep = _blank({'text': (text or '').strip()})
+        rep['unparsed'].append(str(ex))
+        rep['fatal'] = True
+        return rep
     m = REPEAT_RE.search(text or '')
     if m and rep.get('operations'):
         n = _repeat_count(m)
@@ -434,10 +619,54 @@ def _norm_with_map(s: str):
     return ''.join(out), idx
 
 
-def _scan_mentions(t: str, instances: List[Dict]):
-    """在句子里找台面实例名。先精确子串，再归一化兜底（"the 96 well flat 2" 这种）。
+def _alias_spans(t: str, instances: List[Dict], aliases: Optional[Dict[str, str]]):
+    """找出句子里命中的别名（自定义优先于内置），返回已消歧的 [(start, end, instance)]。"""
+    low = (t or '').lower()
+    entries = []
+    seen = set()
+    for key, target in (aliases or {}).items():
+        if isinstance(key, str) and key.strip():
+            entries.append((key.strip(), target, True))
+            seen.add(_norm(key))
+    for key, cat in BUILTIN_ALIASES.items():
+        if _norm(key) not in seen:
+            entries.append((key, cat, False))
+    raw = []
+    for key, target, custom in entries:
+        key_low = key.lower()
+        start = low.find(key_low)
+        while start >= 0:
+            end = start + len(key_low)
+            if key_low.isascii():
+                before = low[start - 1] if start > 0 else ''
+                after = low[end] if end < len(low) else ''
+                if (before.isalnum() or before == '_') or (after.isalnum() or after == '_'):
+                    start = low.find(key_low, start + 1)
+                    continue
+            # 「目标板每孔 60 µL」是液量描述，不是耗材提及（交给 DEST_INIT_RE）
+            if re.match(r'\s*每孔', t[end:]):
+                start = low.find(key_low, start + 1)
+                continue
+            raw.append((start, end, 0 if custom else 1, key, target, custom))
+            start = low.find(key_low, start + 1)
+    raw.sort(key=lambda h: (h[0], -(h[1] - h[0]), h[2]))
+    out, last = [], -1
+    for s, e, _prio, key, target, custom in raw:
+        if s < last:
+            continue
+        inst = _resolve_alias_mention(key, target, custom, instances)
+        if inst is None:
+            continue
+        out.append((s, e, inst))
+        last = e
+    return out
+
+
+def _scan_mentions(t: str, instances: List[Dict], aliases: Optional[Dict[str, str]] = None):
+    """在句子里找台面实例名 / 别名。先精确子串，再归一化兜底，最后别名。
 
     返回 [(start, end, instance)]，按出现位置排序、互不重叠、长的优先。
+    别名在多实例间有歧义时抛 AliasError（列出候选），不静默挑一个。
     """
     low = (t or '').lower()
     cand = []
@@ -470,6 +699,21 @@ def _scan_mentions(t: str, instances: List[Dict]):
             continue
         picked.append((s, e, inst))
         last = e
+    # 别名只在不与实例名提及重叠的位置生效
+    if aliases or BUILTIN_ALIASES:
+        taken = [(s, e) for s, e, _ in picked]
+        for s, e, inst in _alias_spans(t, instances, aliases):
+            if any(not (e <= a or s >= b) for a, b in taken):
+                continue
+            picked.append((s, e, inst))
+        picked.sort(key=lambda h: (h[0], -(h[1] - h[0])))
+        merged, last = [], -1
+        for s, e, inst in picked:
+            if s < last:
+                continue
+            merged.append((s, e, inst))
+            last = e
+        picked = merged
     return picked
 
 
@@ -568,7 +812,7 @@ def _pick_volume(led: 'SpanLedger', original: str, report: Dict):
     return _vol_of(m), original[m.start():m.end()]
 
 
-def _parse_impl(text: str, instances: List[Dict]) -> Dict:
+def _parse_impl(text: str, instances: List[Dict], aliases: Optional[Dict[str, str]] = None) -> Dict:
     """单段解析。多句切分后每段仍调 parse，所以"重复"按段生效。"""
     t = (text or '').strip()
     report = _blank({'text': t})
@@ -588,8 +832,12 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
     # 1) 多句组合
     clauses = [c for c in re.split(CLAUSE_SPLIT, t) if c and c.strip()]
     if len(clauses) > 1:
-        for c in clauses:
-            sub = parse(c, instances)
+        subs = [parse(c, instances, aliases) for c in clauses]
+        if any(sub.get('fatal') for sub in subs):
+            report['unparsed'].extend(u for sub in subs for u in (sub.get('unparsed') or []))
+            report['fatal'] = True
+            return report
+        for sub in subs:
             for k in ('operations', 'notes', 'unparsed', 'warnings', 'defaults'):
                 report[k].extend(sub.get(k) or [])
             for k in ('channels', 'change_tips', 'initial_volume_ul'):
@@ -601,7 +849,7 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
         return report
 
     # 2) 认名 -> 屏蔽名字 -> 再抽体积（名字里的 200ul / 300ml 不是体积）
-    hits = _scan_mentions(t, instances)
+    hits = _scan_mentions(t, instances, aliases)
     masked = _mask(t, [(s, e) for s, e, _ in hits])
     mentioned = [inst for _s, _e, inst in hits]
 
@@ -610,7 +858,8 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
     #    以前只屏蔽了第一个「每孔」，于是"源板每孔 300，目标板每孔 60，取 40"里的 60
     #    接管了 volume_ul —— 用户明说的 40 被顶掉，还 ok=True 零提示。
     led = SpanLedger(masked)
-    dest_spans = [(m.start(), m.end()) for m in DEST_INIT_RE.finditer(masked)]
+    # 「目标板每孔」可能在原文里被别名提及屏蔽，按原文找液量描述（索引等长）
+    dest_spans = [(m.start(), m.end()) for m in DEST_INIT_RE.finditer(t)]
     src_inits, dest_inits = [], []
     for m in INIT_RE.finditer(masked):
         is_dest = any(s <= m.start() < e for s, e in dest_spans)
@@ -664,9 +913,9 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
         dst_tok = m_to.group(1)
     if not mentioned:
         if src_tok:
-            src = match_name(src_tok, instances)
+            src = match_name(src_tok, instances, aliases)
         if dst_tok:
-            dst = match_name(dst_tok, instances)
+            dst = match_name(dst_tok, instances, aliases)
     elif len(mentioned) == 1:
         # 只认出一个名字时，按它在句中的位置判断是源还是目标；
         # 否则「从 <不存在的板> 取 … 到 <真板>」会把两边都当成没认出（归因就错了）
@@ -674,10 +923,10 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
         pos = next((s for s, _e, i in hits if i is inst), 0)
         if m_to is not None and pos >= m_to.start():
             dst = inst
-            src = match_name(src_tok, instances) if src_tok else None
+            src = match_name(src_tok, instances, aliases) if src_tok else None
         else:
             src = inst
-            dst = match_name(dst_tok, instances) if dst_tok else None
+            dst = match_name(dst_tok, instances, aliases) if dst_tok else None
 
     def op(kind, **kw):
         d = {'op': kind, 'channels': chan, 'change_tips': tips}
@@ -727,7 +976,7 @@ def _parse_impl(text: str, instances: List[Dict]) -> Dict:
                 cand = None
                 for g in (pm.groups() if pm else ()):
                     if g:
-                        cand = match_name(g, instances)
+                        cand = match_name(g, instances, aliases)
                         break
                 if cand is not None:
                     kw['prefill_from'] = cand['name']

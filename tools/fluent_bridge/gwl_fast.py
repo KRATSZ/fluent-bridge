@@ -48,7 +48,7 @@ class Transfer:
     clean_water: bool
 
     @classmethod
-    def parse(cls, row):
+    def parse(cls, row, default_liquid_class=""):
         required = {"source", "source_pos", "dest", "dest_pos", "volume_ul"}
         if not isinstance(row, dict) or not required <= row.keys() or (
                 row.keys() - required - {"liquid", "liquid_class", "clean_empty"}):
@@ -60,7 +60,12 @@ class Transfer:
         empty = row.get("clean_empty", False)
         if type(empty) is not bool:
             raise ValueError("clean_empty must be a boolean")
-        liquid_class = _label(row["liquid_class"]) if "liquid_class" in row else ""
+        if "liquid_class" in row:
+            liquid_class = _label(row["liquid_class"])
+        elif default_liquid_class:
+            liquid_class = _label(default_liquid_class)
+        else:
+            liquid_class = ""
         return cls(src, dst, _volume(row["volume_ul"]), liquid_class,
                    empty and row.get("liquid") == "water")
 
@@ -69,12 +74,12 @@ class Transfer:
         return (self.dest[1] - 1) % 8
 
 
-def _stages(rows):
+def _stages(rows, default_liquid_class=""):
     """Preserve the input order for read/write conflicts. Only reorder independent records."""
     reads, writes, seen = set(), set(), set()
     stage = []
     for row in rows:
-        item = Transfer.parse(row)
+        item = Transfer.parse(row, default_liquid_class)
         if row.get("clean_empty") and item.dest in seen:
             raise ValueError("destination already used, cannot claim clean_empty")
         if item.source in writes or item.dest in reads or item.dest in writes:
@@ -118,7 +123,8 @@ def _line(kind, address, volume, liquid_class, mask):
                     tip_mask=str(mask)).to_line()
 
 
-def plan_gwl(transfers, *, tip_ul=1000, max_aspirate_ul=None, multi_dispense=False):
+def plan_gwl(transfers, *, tip_ul=1000, max_aspirate_ul=None, multi_dispense=False,
+             default_liquid_class=""):
     if not isinstance(transfers, list) or not transfers:
         raise ValueError("expected a non-empty transfers array")
     tip = _volume(tip_ul)
@@ -127,7 +133,7 @@ def plan_gwl(transfers, *, tip_ul=1000, max_aspirate_ul=None, multi_dispense=Fal
         raise ValueError("check tip capacity and multi_dispense flag")
     lines, steps, warnings = [], [], []
     tips = barriers = 0
-    for stage in _stages(transfers):
+    for stage in _stages(transfers, default_liquid_class):
         if lines:
             lines.append("B;")
             barriers += 1
@@ -154,6 +160,8 @@ def main(argv=None):
     p.add_argument("plan", type=Path, help="JSON plan, see transfers.example.json")
     p.add_argument("--multi-dispense", action="store_true",
                    help="combine only water to explicitly clean, empty destinations")
+    p.add_argument("--liquid-class", default="",
+                   help="default liquid class for rows without liquid_class (e.g. a no-cLLD class)")
     p.add_argument("--output", type=Path, help="create a new .gwl, never overwrite an active worklist")
     p.add_argument("--json", action="store_true", help="compact JSON")
     args = p.parse_args(argv)
@@ -163,7 +171,8 @@ def main(argv=None):
             raise ValueError("unexpected plan fields")
         result = plan_gwl(plan.get("transfers"), tip_ul=plan.get("tip_ul", 1000),
                           max_aspirate_ul=plan.get("max_aspirate_ul"),
-                          multi_dispense=args.multi_dispense)
+                          multi_dispense=args.multi_dispense,
+                          default_liquid_class=args.liquid_class or "")
         if args.output:
             if args.output.suffix.lower() != ".gwl":
                 raise ValueError("output must be a .gwl file")

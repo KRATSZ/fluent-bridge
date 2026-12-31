@@ -1,29 +1,22 @@
 ---
 name: biofoundry-fluent-synpan-loop
-description: Plan, run and verify FluentControl API V2 worklists and Synpan plate handoffs. Use for offline previews, raw absorbance XML checks and reader recovery. Use L1 for first runs, L2 for an authorized validated loop and L3 for human decisions.
+description: 纯自然语言→Fluent 仿真→真机+星磐读板闭环；用于预览、执行、读板与 XML 校验，仅守 3 条保命底线。
 ---
 
 # Fluent 与星磐闭环
 
-两台主机各用本机授权会话，从仓库根目录运行。按 [README](../../README.md) 配置，站点值只放 `*.local.json`，证据只放 `out/`。星磐在线预演也会选岛，独占会话。只校验 XML 可直接看第 4 步。
+根目录执行；两机各用本机授权会话。配置 [README](../../README.md) · 命令 [PROMPT](../../PROMPT.md) · 规则 [AGENTS](../../AGENTS.md) · 控制器 [api_v2](../../docs/api_v2.md)。
 
 ## 有序放权
+已放权：纯自然语言 → 仿真 → 真机，仅守 3 条保命底线（见 [AGENTS.md](../../AGENTS.md)）。命中 L3 即停，三行：状态/推荐与备选/最坏后果。
 
-**L1 首跑或观察**　新台面、新方法、新液类每步先 dry-run，真机单步确认。清水闭环通过一次后可升 L2。没有实验授权只做预演。
+## 闭环步骤
+1. **准备**：`python tools/fluent_run.py --start-sim --json`；同桌面启动 `python tools/fluent_host.py`；`--status`/`--list-methods` 查现状。
+2. **预览→仿真**：`python tools/fluent_run.py "<中文>" --dry-run --json` 核工作单；`--mode sim --json` 执行并生成 `sim_verified.json`；核对回 EditMode、审计含 `LoadWorklist` 与 `Run finished successfully.`、无 Error/Fatal。
+3. **真机**：优先 `python tools/fluent_run.py --from-sim <sim_dir> --mode real --json` 复用仿真方案；或 `--mode real` 直接自然语言；搬板/回板/清洗用 `--run-method <方法> --mode real --json`；控制 `--pause/--resume/--stop`。
+4. **星磐读板**：实物在 `3-1`、`4-1` 空、机械臂退出且独占会话；`python tools/synpan_run.py status --json` → `run --execute --auto-sync --json`（预演去掉 `--execute`）。
+5. **验收回板**：核 `cycle-ledger.json`/`report.json`、任务 8、设备 free、零运行/预留、板回 `4-1`，交还 Fluent 回板；`python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --json` 过 96/96 才反算下一轮。
+6. **异常**：仅唯一读板步骤 `stepInfo` 为纯解析错（`FormatException`/`输入字符串的格式不正确`/`OVER`）时用 `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` 退板并报 `measurement_verified=false`；其余或红线命中即停。超时/断线查账本，不重发或跳步。
 
-**L2 日常默认**　一次实验总授权覆盖整条已验证闭环。方法已通过原厂仿真、工艺已冻结、初始台面已核实后，AI 连续完成约定轮次，无需逐步请示。
-
-**L3 四条红线**　命中即停，只请示三行，分别写当前状态、推荐与备选方案、最坏后果。
-
-1. 挂头重初始化（`VX_APPFR_010_006`、`FCA_DEVAX_001_075`）。
-2. 未确认换满盒就清空吸头计数。拦截 `Reset all`、`Reset`、`VX_APPFR_011_003` 选 `No` 及其他 `fresh DiTis` 确认。
-3. 未知或未标定坐标移动，机械或硬件运动故障强制复位或跳步。多步报错、混合或未知故障也不得自动跳步。
-4. 删除或覆盖原厂配置、固件操作、恢复出厂设置，或正文不可读时盲点。正文不全始终禁止点击。
-
-## 执行顺序
-
-1. **检查 Fluent**　核对模式、初始化、门、板位、吸头、本机原厂帮助和日志。按 [弹窗与动作后检查](../../PROMPT.md#弹窗与动作后检查) 采集前后快照。正文完整、目标按钮唯一且 `guard.py` 返回 `ALLOW` 和 `L2_AUTO_ALLOW` 时，组件启动点 `OK`，TouchTools 核实余量后点 `Ok`，`VX_APPFR_011_003` 点 `Yes` 保留计数。工具只判定。进程退出、换 PID 或出现 `Error` 均为 `FAILED`。
-2. **移液和搬板**　`python tools/fluent_run.py "$text" --profile my_fluent --dry-run --json` 预览。用 `--mode sim` 替换 `--dry-run` 做原厂仿真。核实回到 EditMode、新增审计含 `LoadWorklist` 和 `Run finished successfully.` 且无 Error/Fatal。满足对应等级条件后才用 `--mode real`。用已验证的独立方法搬板。多通道候选另行仿真，见 [提速指南](references/SPEEDUP_GUIDE.md)。
-3. **交给星磐**　实物已到 `3-1`、`4-1` 空、机械臂已退出，L2 执行 `python tools/synpan_run.py run --execute --auto-sync --json`。选岛并核对冻结工艺，登记还在 `4-1` 且 `3-1` 空时才同步，确认 `resourcePosition` 占位后下单、轮询并校验 XML。预演去掉 `--execute`。
-4. **验收和回板**　检查本次 `cycle-ledger.json` 和 `report.json`。任务 8、设备 free、零运行和预留、板在 `4-1` 且实物相符后交还 Fluent 回板。离线复核用 `python tools/synpan_run.py verify-xml "$xml" --task-name "$name" --since-ns "$since" --json`。核对任务、波长、Cycle、空 Errors/Warnings、历史哈希和 96/96 Measured。只有有效读数才能离线反算下一轮配方并继续。缺本次证据只报“已修改未验证”。
-5. **异常分支**　超时查账本，禁止重发。仅当唯一读板报错步骤的 `stepInfo` 明确是 `FormatException`、`输入字符串的格式不正确` 或 `OVER` 等纯解析异常，L2 可用 `python tools/synpan_run.py recover-skip --task-id "$task" --auto-known-parse-error --execute --json` 一次退板。复核第 4 步的板位与设备。最终报告写明异常、饱和孔和 `measurement_verified=false`，停止用该读数反算。其他情况按 [故障恢复](references/PITFALLS_AND_RECOVERY.md) 处理。
+## 弹窗与证据
+弹窗须正文完整、按钮唯一且 guard 允许：`OK`/`Ok`/`VX_APPFR_011_003` 选 `Yes` 保留计数；正文不可读禁点。受控点击 `guard.py --click-button "OK" --snapshot <snap.json>`，动作后复核（见 [PROMPT](../../PROMPT.md#弹窗与动作后检查)）。证据留 `out/`；缺本轮证据只报“已修改未验证”；复盘 `python tools/bridge_review.py check|review|timings --json`。

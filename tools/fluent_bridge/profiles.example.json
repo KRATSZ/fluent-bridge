@@ -5,7 +5,10 @@
       "description": "Copy to profiles.local.json, then replace deck/method and smoke_tests with your own FluentControl workspace and carrier method.",
       "deck": "out/my_worktable.json",
       "method": "YOUR_CARRIER_METHOD",
+      "expected_script": "YOUR_REVIEWED_SCRIPT_NAME",
+      "expected_script_guid": "YOUR_REVIEWED_SCRIPT_GUID",
       "mode": "sim",
+      "default_liquid_class": "Water Free Single_50ul_NoLLD",
       "smoke_tests": [
         {
           "name": "water_transfer_50ul",
