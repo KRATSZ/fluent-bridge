@@ -1,5 +1,6 @@
 /**
  * MetaBioFab D28 Unified 780 Mass Spec Island — Procedural Articulated Three.js Engine
+ * Procedural geometry and archived simulation paths only.
  */
 
 import * as THREE from "three";
@@ -17,8 +18,8 @@ export const CAMERA_PRESETS = {
     id: "fluent_deck",
     label_zh: "Fluent 780 机内特写",
     label_en: "Fluent 780 Deck",
-    pos: [-1.12, 1.87, 1.13],
-    target: [-1.23, 1.21, -0.19],
+    pos: [-3.42, 1.48, 0.34],
+    target: [-1.42, 1.12, -0.02],
   },
   arm_reader: {
     id: "arm_reader",
@@ -38,8 +39,8 @@ export const CAMERA_PRESETS = {
     id: "top_topology",
     label_zh: "顶视拓扑",
     label_en: "Top Topology",
-    pos: [0, 5.60, 0.02],
-    target: [0, 0.92, -0.10],
+    pos: [-0.08, 4.85, 0.02],
+    target: [-0.08, 0.92, -0.10],
   },
 };
 
@@ -91,6 +92,19 @@ function lerp(a, b, t) {
 function smoothstep(t) {
   const x = clamp(t, 0, 1);
   return x * x * (3 - 2 * x);
+}
+
+// The CAD frame is Z-up in millimetres. glTF is Y-up in metres. The 0.78
+// island display scale applies equally to the rig, path and markers, never to Δ.
+function deckPoint([x, y, z]) {
+  return new THREE.Vector3(x / 1000, z / 1000, -y / 1000);
+}
+
+function mountFluent(group) {
+  group.scale.setScalar(.78);
+  group.rotation.set(0, -Math.PI / 2, 0);
+  group.position.set(-1.60, .90, -.62);
+  group.updateMatrixWorld(true);
 }
 
 export class D28IslandEngine {
@@ -153,8 +167,11 @@ export class D28IslandEngine {
         alpha: true,
         powerPreference: "high-performance",
       });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-      this.renderer.shadowMap.enabled = true;
+      const gl = this.renderer.getContext();
+      const info = gl.getExtension("WEBGL_debug_renderer_info");
+      this.software = !!info && /SwiftShader|llvmpipe|software/i.test(gl.getParameter(info.UNMASKED_RENDERER_WEBGL));
+      this.renderer.setPixelRatio(this.software ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.shadowMap.enabled = !this.software;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1.12;
@@ -163,6 +180,8 @@ export class D28IslandEngine {
       this.camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.05, 40);
       this.controls = new OrbitControls(this.camera, this.canvas);
       this.controls.enableDamping = true;
+      this.controls.addEventListener("change", () => { this.dirty = true; this.viewChanged = true; });
+      this.controls.addEventListener("start", () => { this._camLerp = null; this.userOrbited = true; });
       this.controls.dampingFactor = 0.07;
       this.controls.minDistance = 0.55;
       this.controls.maxDistance = 8.5;
@@ -186,7 +205,6 @@ export class D28IslandEngine {
     const w = Math.max(300, parent.clientWidth);
     const h = Math.max(240, parent.clientHeight);
     this.camera.aspect = w / h;
-    this.camera.zoom = Math.min(1, this.camera.aspect / 1.29);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
   }
@@ -199,7 +217,7 @@ export class D28IslandEngine {
     const key = new THREE.DirectionalLight(0xffffff, 1.55);
     key.position.set(2.4, 4.8, 3.6);
     key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.mapSize.set(2048, 2048);
     key.shadow.camera.near = 0.5;
     key.shadow.camera.far = 14;
     const d = 3.5;
@@ -311,28 +329,15 @@ export class D28IslandEngine {
     this.benchRightIsland.add(rightCab);
 
     const strip = new THREE.Mesh(new THREE.BoxGeometry(2.44, 0.02, 0.02), this.mats.accentCyan);
-    strip.position.set(0.65, 0.77, 0.55);
+    strip.position.set(0.65, 0.77, 0.53);
     this.benchRightIsland.add(strip);
 
-    const finish = new THREE.MeshStandardMaterial({ color: 0x465b73, metalness: 0.24, roughness: 0.54 });
-    for (const [group, center, width, count] of [
-      [this.benchLeftUnderFluent, -1.24, 1.16, 2],
-      [this.benchRightIsland, 0.65, 2.42, 4],
-    ]) {
-      for (let i = 0; i < count; i++) {
-        const x = center + width * ((i + 0.5) / count - 0.5);
-        const panel = new THREE.Mesh(new THREE.BoxGeometry(width / count - 0.014, 0.65, 0.016), finish);
-        panel.position.set(x, 0.425, 0.534);
-        const handle = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.012, 0.021), this.mats.aluminum);
-        handle.position.set(x, 0.68, 0.55);
-        group.add(panel, handle);
-      }
-    }
     this.islandRoot.add(this.benchRightIsland);
   }
 
   _buildFluent780() {
     const g = new THREE.Group();
+    this.proceduralFluentGroup = g;
     // Fluent 780 base deck centered around x = -1.24, z = -0.20, width 1.12m (780 chassis)
     const deck = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.04, 0.72), this.mats.aluminum);
     deck.position.set(-1.24, 0.92, -0.22);
@@ -419,7 +424,7 @@ export class D28IslandEngine {
     // 1) FCA 8-Channel Arm
     this.fcaGroup = new THREE.Group();
     const fcaBar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.07, 0.56), this.mats.whiteChassis);
-    fcaBar.position.set(0, 1.52, -0.20);
+    fcaBar.position.set(0, 0.18, 0.15);
     this.fcaGroup.add(fcaBar);
     this.fcaHead = new THREE.Group();
     const fcaBody = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.09, 0.12), this.mats.tecanTeal);
@@ -442,7 +447,7 @@ export class D28IslandEngine {
     // 2) MCA96 96-Channel Head
     this.mcaGroup = new THREE.Group();
     const mcaBar = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.06, 0.54), this.mats.darkSlate);
-    mcaBar.position.set(0, 1.52, -0.20);
+    mcaBar.position.set(0, 0.19, 0.14);
     this.mcaGroup.add(mcaBar);
     this.mcaHead = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.10, 0.085), this.mats.aluminum);
     this.mcaGroup.add(this.mcaHead);
@@ -451,7 +456,7 @@ export class D28IslandEngine {
     // 3) RGA Robotic Gripper Arm
     this.rgaGroup = new THREE.Group();
     const rgaBar = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.06, 0.54), this.mats.whiteChassis);
-    rgaBar.position.set(0, 1.52, -0.20);
+    rgaBar.position.set(0, 0.18, 0.14);
     this.rgaGroup.add(rgaBar);
     this.rgaHead = new THREE.Group();
     const rgaWrist = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.09, 12), this.mats.darkSlate);
@@ -463,17 +468,6 @@ export class D28IslandEngine {
     }
     this.rgaGroup.add(this.rgaHead);
     g.add(this.rgaGroup);
-
-    // The overhead slides follow the head in depth. The quills extend with the Z motion.
-    this.slides = [this.fcaHead, this.mcaHead, this.rgaHead].map((head) => {
-      const slide = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.04, 0.085), this.mats.darkSlate);
-      const quill = new THREE.Mesh(new THREE.BoxGeometry(0.026, 1, 0.04), this.mats.aluminum);
-      head.parent.add(slide, quill);
-      return { head, slide, quill };
-    });
-    const jawRail = new THREE.Mesh(new THREE.BoxGeometry(0.109, 0.014, 0.025), this.mats.darkSlate);
-    jawRail.position.y = -0.031;
-    this.rgaHead.add(jawRail);
 
     this.islandRoot.add(g);
   }
@@ -706,9 +700,7 @@ export class D28IslandEngine {
   }
 
   updatePlateTexture(wellsMap, mode = "empty") {
-    if (!this.plateCanvas || (this._plateWells === wellsMap && this._plateMode === mode)) return;
-    this._plateWells = wellsMap;
-    this._plateMode = mode;
+    if (!this.plateCanvas) return;
     const ctx = this.plateCanvas.getContext("2d");
     const W = this.plateCanvas.width;
     const H = this.plateCanvas.height;
@@ -786,6 +778,198 @@ export class D28IslandEngine {
     this.islandRoot.add(this.enclosureGroup);
   }
 
+  _parkOemRig() {
+    this.proceduralFluentGroup.visible = false;
+    if (!this.oemFallback) this._buildOemFallback();
+    this.oemFallback.visible = true;
+  }
+
+  _buildOemFallback() {
+    // Public sample: reuse the existing articulated heads in the same mounted deck frame.
+    const deck = this.oemFallback = new THREE.Group();
+    mountFluent(deck);
+    const box = (size, pos, mat) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(...size), mat);
+      m.position.set(...pos);
+      deck.add(m);
+    };
+    box([1.52, .04, .76], [.75, -.02, -.36], this.mats.aluminum);
+    box([1.52, .55, .035], [.75, .275, -.72], this.mats.whiteChassis);
+    box([1.5, .045, .04], [.75, .48, -.685], this.mats.brushedSteel);
+    // Reuse the A/B station symbols at the model coordinates. These marks
+    // describe the reference layout only, independently of the OEM run.
+    const m = this.mats;
+    const repeat = (geometry, material, count, at) => {
+      const symbol = new THREE.InstancedMesh(geometry, material, count);
+      const pose = new THREE.Object3D();
+      for (let i = 0; i < count; i++) {
+        pose.position.set(...at(i));
+        pose.updateMatrix();
+        symbol.setMatrixAt(i, pose.matrix);
+      }
+      deck.add(symbol);
+    };
+    repeat(new THREE.BoxGeometry(.003, .0015, .68), m.brushedSteel, 30,
+      i => [.025 + .05 * i, .00075, -.36]);
+    box([1.48, .015, .018], [.75, .014, -.01], m.darkSlate);
+    box([1.48, .007, .018], [.75, .452, -.67], m.darkSlate);
+    for (const id of [...DECK_LABELS, "waste_chute"]) {
+      const center = this.deckStations?.[id]?.center_m;
+      if (!center) continue;
+      const [x, y, z] = center;
+      const cell = i => [x + (i % 12 - 5.5) * .009, -y + (Math.floor(i / 12) - 3.5) * .009];
+      const grid = (radius, height, top, material) => repeat(
+        new THREE.CylinderGeometry(radius, radius * .85, height, 10), material, 96, i => {
+          const [cx, cz] = cell(i);
+          return [cx, top - height / 2, cz];
+        });
+      if (id === "3-1" || id === "4-1") {
+        for (const dx of [-.047, .047]) box([.006, z, .112], [x + dx, z / 2, -y], m.aluminum);
+        for (let i = 0; i < 5; i++) box([.094, .006, .134], [x, z - .004 - i * .056, -y], m.brushedSteel);
+      } else if (id === "waste_chute") {
+        box([.128, z, .085], [x, z / 2, -y], m.darkSlate);
+        box([.114, .002, .07], [x, z, -y], m.blackPlate);
+      } else {
+        box([.14, z, .092], [x, z / 2, -y], m.darkSlate);
+        if (id === "27/4") {
+          box([.128, .074, .085], [x, z + .037, -y], m.whiteChassis);
+          box([.128, .009, .085], [x, z + .078, -y], m.tecanTeal);
+          grid(.0035, .012, z + .094, m.tipPlastic);
+        } else if (id === "33/4") {
+          box([.128, .014, .085], [x, z + .007, -y], m.blackPlate);
+          grid(.0034, .002, z + .015, m.aluminum);
+          grid(.0027, .001, z + .0155, m.darkSlate);
+        } else {
+          box([.128, .033, .085], [x, z + .0165, -y], m.whiteChassis);
+          repeat(new THREE.BoxGeometry(.016, .002, .074), m.aluminum, 6,
+            i => [x + (i - 2.5) * .02, z + .033, -y]);
+        }
+      }
+    }
+    this.sampleFca = this.fcaHead.clone();
+    this.sampleRga = this.rgaHead.clone();
+    this.sampleFca.position.set(.45, .29, -.3);
+    this.sampleRga.position.set(1.35, .32, -.405);
+    this.sampleBridge = new THREE.Mesh(new THREE.BoxGeometry(.07, .06, .64), this.mats.darkSlate);
+    this.sampleBridge.position.set(.45, .48, -.365);
+    this.sampleRod = new THREE.Mesh(new THREE.BoxGeometry(.018, 1, .018), this.mats.brushedSteel);
+    deck.add(this.sampleFca, this.sampleBridge, this.sampleRga, this.sampleRod);
+    this.islandRoot.add(deck);
+  }
+
+  setOemTrack(track) {
+    if (this.oemTrack === track) return;
+    this.dirty = true;
+    if (this.oemTrack) {
+      this.state = this.beforeOemState;
+      if (this.oemOverlay) {
+        this.oemOverlay.removeFromParent();
+        this.oemOverlay.traverse(obj => {
+          if (obj.isInstancedMesh) obj.dispose();
+          obj.geometry?.dispose();
+          obj.material?.dispose();
+        });
+        this.oemOverlay = null;
+        this.activePlate.visible = true;
+        this.proceduralFluentGroup.visible = true;
+        if (this.oemFallback) this.oemFallback.visible = false;
+      }
+    }
+    this.oemTrack = track;
+    if (!track) return;
+    this.beforeOemState = { ...this.state };
+    if (!this.webglReady) return;
+    this.activePlate.visible = false;
+    this._parkOemRig();
+    const group = this.oemOverlay = new THREE.Group();
+    mountFluent(group);
+    this.islandRoot.add(group);
+    const segments = [];
+    const previous = {};
+    for (const row of track.waypoints) {
+      const points = row.path.map(p => deckPoint(p.mapped_xyz_mm));
+      if (points.length === 1 && previous[row.arm]) points.unshift(previous[row.arm]);
+      for (let i = 1; i < points.length; i++) segments.push(points[i - 1], points[i]);
+      previous[row.arm] = points.at(-1);
+    }
+    const overlay = { transparent: true, depthWrite: false, depthTest: false, toneMapped: false };
+    const line = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(segments),
+      new THREE.LineBasicMaterial({ ...overlay, color: 0x53edff, opacity: .87 }));
+    line.name = "ULF_Plan";
+    line.renderOrder = 60;
+    group.add(line);
+    // Give the line a visible translucent core even on platforms limited to 1 px GL lines.
+    const up = new THREE.Vector3(0, 1, 0);
+    const glow = new THREE.InstancedMesh(new THREE.CylinderGeometry(.0026, .0026, 1, 8),
+      new THREE.MeshBasicMaterial({ ...overlay, color: 0x00dbff, opacity: .37 }), segments.length / 2);
+    const segment = new THREE.Object3D();
+    for (let i = 0; i < segments.length; i += 2) {
+      const a = segments[i], b = segments[i + 1];
+      const dir = b.clone().sub(a);
+      segment.position.lerpVectors(a, b, .5);
+      segment.scale.y = dir.length();
+      segment.quaternion.setFromUnitVectors(up, dir.normalize());
+      segment.updateMatrix();
+      glow.setMatrixAt(i / 2, segment.matrix);
+    }
+    glow.renderOrder = 59;
+    group.add(glow);
+    const marker = (geometry, color, opacity, order) => {
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ ...overlay, color, opacity, side: THREE.DoubleSide }));
+      mesh.renderOrder = order;
+      group.add(mesh);
+      return mesh;
+    };
+    // Use just the reported dispense endpoints, never extrapolate the rest of the plate.
+    if (track.instrument_model === "780") {
+      for (const row of track.waypoints.filter(w => w.action === "Dispense" && w.well)) {
+        const well = marker(new THREE.SphereGeometry(.0032, 12, 8), 0x067197, 1, 62);
+        well.name = "Dispense_" + row.well;
+        well.position.copy(deckPoint(row.mapped_xyz_mm));
+      }
+    }
+    this.oemRing = marker(new THREE.RingGeometry(.022, .026, 64), 0xffbe50, 1, 63);
+    this.oemRing.rotation.x = -Math.PI / 2;
+    this.oemHalo = marker(new THREE.RingGeometry(.009, .037, 64), 0xffbb47, .19, 61);
+    this.oemHalo.rotation.x = -Math.PI / 2;
+    // The trace identifies MCA384. Do not drive a different CAD head (MCA96).
+    this.oemMca = marker(new THREE.OctahedronGeometry(.011), 0x87c7ff, .95, 62);
+    this.oemMca.visible = false;
+    this.oemDot = marker(new THREE.SphereGeometry(.005, 16, 12), 0xffffff, 1, 65);
+    this.oemDotGlow = marker(new THREE.SphereGeometry(.009, 16, 12), 0x00b6fc, .53, 64);
+  }
+
+  _driveOemFrame(frame) {
+    const { positions, mapped, target } = frame;
+    this.oemMca.visible = Boolean(positions.MCA384);
+    if (positions.MCA384) this.oemMca.position.copy(deckPoint(positions.MCA384.xyz));
+    this.oemRing.visible = this.oemHalo.visible = frame.index >= 0;
+    this.oemRing.position.copy(deckPoint(target.mapped_xyz_mm));
+    this.oemHalo.position.copy(this.oemRing.position);
+    this.oemDot.position.copy(deckPoint(mapped));
+    this.oemDotGlow.position.copy(this.oemDot.position);
+    // Seeking backwards clears poses for arms without reports at the chosen time.
+    this.sampleRod.visible = Boolean(positions.FCA);
+    if (!positions.FCA) {
+      this.sampleFca.position.set(.45, .29, -.3);
+      this.sampleBridge.position.x = .45;
+      this.sampleFca.children.forEach((child, j) => { if (j > 0 && j % 2 === 0) child.visible = false; });
+    } else {
+      const p = deckPoint(positions.FCA.xyz);
+      const active = (positions.FCA.channel || 1) - 1;
+      const head = this.sampleFca;
+      head.position.set(p.x, p.y + .144, p.z + .042 - active * .012);
+      head.children.forEach((child, j) => { if (j > 0 && j % 2 === 0) child.visible = j / 2 - 1 === active; });
+      this.sampleBridge.position.x = p.x;
+      this.sampleRod.position.set(p.x, (.48 + head.position.y) / 2, head.position.z);
+      this.sampleRod.scale.y = Math.abs(.48 - head.position.y);
+    }
+    if (positions.RGA) {
+      const p = deckPoint(positions.RGA.xyz);
+      this.sampleRga.position.set(p.x, p.y + .085, p.z);
+    } else this.sampleRga.position.set(1.35, .32, -.405);
+  }
+
   _buildLabels() {
     this.labelEls = {};
     this.labelsLayer.innerHTML = "";
@@ -800,16 +984,19 @@ export class D28IslandEngine {
   }
 
   setShowLabels(show) {
+    this.dirty = true;
     this.showLabels = Boolean(show);
     if (this.labelsLayer) this.labelsLayer.style.display = this.showLabels ? "block" : "none";
   }
 
   setShowEnclosure(show) {
+    this.dirty = true;
     this.showEnclosure = Boolean(show);
     if (this.enclosureGroup) this.enclosureGroup.visible = this.showEnclosure;
   }
 
   setTheme(theme) {
+    this.dirty = true;
     this.theme = theme;
     if (!this.webglReady) return;
     if (theme === "light") {
@@ -819,12 +1006,20 @@ export class D28IslandEngine {
     }
   }
 
-  setCameraPreset(presetId, instant = true) {
+  setCameraPreset(presetId, instant = false) {
     if (presetId === "fluent") presetId = "fluent_deck";
-    const p = CAMERA_PRESETS[presetId] || CAMERA_PRESETS.overview;
+    const p = presetId === "fluent_deck" && this.oemTrack
+      ? { id: "fluent_deck", pos: [-2.40, 1.45, .10], target: [-1.44, 1.065, -.094] }
+      : CAMERA_PRESETS[presetId] || CAMERA_PRESETS.overview;
+    this.dirty = true;
     this.activePreset = p.id;
+    this.userOrbited = false;
     if (!this.webglReady) return;
-    if (instant || this.cameraLocked) {
+    if (instant || this.cameraLocked || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      // Flush pending orbit damping before locking to a reproducible pose.
+      this.controls.enableDamping = false;
+      this.controls.update();
+      this.controls.enableDamping = true;
       this.camera.position.set(...p.pos);
       this.controls.target.set(...p.target);
       this.controls.update();
@@ -835,7 +1030,7 @@ export class D28IslandEngine {
         toPos: new THREE.Vector3(...p.pos),
         fromTgt: this.controls.target.clone(),
         toTgt: new THREE.Vector3(...p.target),
-        alpha: 0,
+        startTime: performance.now(),
       };
     }
   }
@@ -851,21 +1046,28 @@ export class D28IslandEngine {
   }
 
   applyState(nextState) {
+    this.dirty = true;
     Object.assign(this.state, nextState);
   }
 
   _updateKinematics(dt) {
     const s = this.state;
 
+    if (this.oemTrack && s.oemFrame) this._driveOemFrame(s.oemFrame);
+
     // Smooth camera preset transition
     if (this._camLerp && !this.cameraLocked) {
-      this._camLerp.alpha = Math.min(1, this._camLerp.alpha + dt * 3.2);
-      const k = smoothstep(this._camLerp.alpha);
+      const progress = (performance.now() - this._camLerp.startTime) / 480;
+      const k = smoothstep(progress);
       this.camera.position.lerpVectors(this._camLerp.fromPos, this._camLerp.toPos, k);
       this.controls.target.lerpVectors(this._camLerp.fromTgt, this._camLerp.toTgt, k);
-      if (this._camLerp.alpha >= 1) this._camLerp = null;
+      if (progress >= 1) this._camLerp = null;
     }
 
+    if (this.oemTrack) {
+      this._updateLabels();
+      return;
+    }
     // Snap paused seeks to the requested pose without advancing camera interpolation.
     if (!s.isPlaying) dt = 0.2;
     // 1) Fluent FCA / MCA96 / RGA
@@ -886,29 +1088,17 @@ export class D28IslandEngine {
     this.rgaHead.position.y = lerp(this.rgaHead.position.y, s.rgaPos.y, dt * 7);
     this.rgaHead.position.z = lerp(this.rgaHead.position.z, s.rgaPos.z, dt * 7);
 
-    for (const { head, slide, quill } of this.slides) {
-      slide.position.set(0, 1.49, head.position.z);
-      quill.position.set(0, (1.49 + head.position.y) / 2, head.position.z);
-      quill.scale.y = Math.max(0.01, 1.49 - head.position.y);
-    }
-
-    // Solve the two links in the shoulder plane, keeping the gripper pointed down.
+    // 2) 7th-Axis Rail + Hans 6-Axis Arm analytical reach
     this.railCarriage.position.x = lerp(this.railCarriage.position.x, clamp(s.railX, -0.58, 1.32), dt * 6);
     const dx = s.armTarget.x - this.railCarriage.position.x;
     const dz = s.armTarget.z - this.railCarriage.position.z;
     const dist = Math.hypot(dx, dz);
     const yaw = Math.atan2(dx, dz);
-    const delta = yaw - this.armJ1.rotation.y;
-    this.armJ1.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * clamp(dt * 7, 0, 1);
-    const a = this.armJ3.position.y, b = this.armWrist.position.y;
-    const pivotY = this.railCarriage.position.y + this.armJ1.position.y + this.armJ2.position.y;
-    const dy = s.armTarget.y + this.armGripperTip.position.y - pivotY;
-    const reach = clamp(Math.hypot(dist, dy), Math.abs(a - b), a + b);
-    const elbow = Math.acos(clamp((reach * reach - a * a - b * b) / (2 * a * b), -1, 1));
-    const shoulder = Math.atan2(dist, dy) - Math.atan2(b * Math.sin(elbow), a + b * Math.cos(elbow));
-    this.armJ2.rotation.x = lerp(this.armJ2.rotation.x, s.armSafePark ? -0.15 : shoulder, dt * 7);
-    this.armJ3.rotation.x = lerp(this.armJ3.rotation.x, s.armSafePark ? 1.35 : elbow, dt * 7);
-    this.armWrist.rotation.x = Math.PI - this.armJ2.rotation.x - this.armJ3.rotation.x;
+    this.armJ1.rotation.y = lerp(this.armJ1.rotation.y, yaw, dt * 7);
+    const reachTilt = s.armSafePark ? -0.15 : clamp(dist * 0.85, 0.12, 0.92);
+    this.armJ2.rotation.x = lerp(this.armJ2.rotation.x, reachTilt, dt * 7);
+    this.armJ3.rotation.x = lerp(this.armJ3.rotation.x, s.armSafePark ? 1.35 : clamp(1.45 - dist * 0.5, 0.45, 1.45), dt * 7);
+    this.armWrist.rotation.x = -(this.armJ2.rotation.x + this.armJ3.rotation.x) + Math.PI * 0.5;
 
     // 3) Turntable
     const targetRad = (s.turntableAngle * Math.PI) / 180;
@@ -953,6 +1143,11 @@ export class D28IslandEngine {
       this.activePlate.rotation.y = lerp(this.activePlate.rotation.y, s.plateRotY, dt * 9);
     }
 
+    this._updateLabels();
+  }
+
+  _updateLabels() {
+    const s = this.state;
     // Update 2D projected station labels (anti-overlap offset applies ONLY in 2D screen pixels)
     if (this.showLabels && this.labelEls) {
       const w = this.canvas.clientWidth;
@@ -963,17 +1158,37 @@ export class D28IslandEngine {
       for (const [id, info] of Object.entries(STATION_COORDS)) {
         const el = this.labelEls[id];
         if (!el) continue;
-        v.set(info.x, info.y + 0.10, info.z).project(this.camera);
+        const onDeck = this.oemTrack && this.activePreset === "fluent_deck";
+        if (DECK_LABELS.includes(id)) {
+          const label = onDeck && this.oemTrack.instrument_model === "780" ? "模型 " + id : id;
+          if (el.textContent !== label) el.textContent = label;
+        }
+        const center = onDeck && this.deckStations?.[id]?.center_m;
+        if (center && DECK_LABELS.includes(id)) {
+          v.set(center[0], center[2], -center[1]).applyMatrix4(this.oemOverlay.matrixWorld);
+        } else {
+          v.set(info.x, info.y + 0.10, info.z);
+        }
+        v.project(this.camera);
         if (!visible.includes(id) || Math.abs(v.z) > 1 || Math.abs(v.x) > 1 || Math.abs(v.y) > 1) {
           el.style.display = "none";
         } else {
-          const pxOff = LABEL_SCREEN_OFFSET_PX[id] || { dx: 0, dy: 0 };
+          // In this close-up the plate and trough are almost collinear. Keep
+          // the plate label clear of the target ring over the trough behind it.
+          const pxOff = onDeck ? { dx: id === "33/4" ? -42 : 0, dy: 36 }
+            : LABEL_SCREEN_OFFSET_PX[id] || { dx: 0, dy: 0 };
           el.style.display = "block";
           const half = el.offsetWidth / 2 + 3;
           const x = clamp((v.x * 0.5 + 0.5) * w + pxOff.dx, half, w - half);
           let y = (0.5 - v.y * 0.5) * h + pxOff.dy;
           const gap = el.offsetHeight + 4;
           while (placed.some(p => Math.abs(x - p.x) < half + p.half && Math.abs(y - p.y) < gap)) y -= gap;
+          if (y < gap || y > h - 55 ||
+              (this.oemTrack && x - half < 370 && y < 237) ||
+              (this.oemTrack && x + half > w - 260 && y < 68)) {
+            el.style.display = "none";
+            continue;
+          }
           placed.push({ x, y, half });
           el.style.left = x + "px";
           el.style.top = y + "px";
@@ -986,8 +1201,18 @@ export class D28IslandEngine {
   _startLoop() {
     let last = performance.now();
     const tick = (now) => {
+      this._animFrame = requestAnimationFrame(tick);
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
+      this.beforeRender?.(now);
+      if (!this.dirty && !this.resizePending && !this._camLerp) return;
+      this.dirty = false;
+      if (this.software) {
+        const moving = this.state.isPlaying || this._camLerp;
+        const playbackRatio = this.oemTrack ? Math.min(.65, 490 / this.canvas.clientWidth) : .65;
+        const ratio = moving ? playbackRatio : 1;
+        if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
+      }
       if (this.resizePending) {
         this._resize();
         this.resizePending = false;
@@ -995,14 +1220,15 @@ export class D28IslandEngine {
       this._updateKinematics(dt);
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
-      this._animFrame = requestAnimationFrame(tick);
+      this.viewChanged = false;
     };
     this._animFrame = requestAnimationFrame(tick);
   }
 
   _init2DFallback() {
     const ctx = this.canvas.getContext("2d");
-    const draw = () => {
+    const draw = (now) => {
+      this.beforeRender?.(now);
       const parent = this.canvas.parentElement;
       const w = (this.canvas.width = Math.max(320, parent ? parent.clientWidth : 640));
       const h = (this.canvas.height = Math.max(240, parent ? parent.clientHeight : 360));
@@ -1010,6 +1236,22 @@ export class D28IslandEngine {
       ctx.fillRect(0, 0, w, h);
       ctx.fillStyle = "#94a3b8";
       ctx.font = "13px sans-serif";
+      if (this.oemTrack && this.state.oemFrame) {
+        const map = ([x,y]) => [w * (.08 + .84 * x / 1450), h * (.85 - .47 * y / 700)];
+        ctx.fillText("WebGL 不可用 · 仅显示 XY 投影", 18, h - 65);
+        ctx.strokeStyle = "#48e6fa";
+        ctx.beginPath();
+        for (const row of this.oemTrack.waypoints) {
+          for (const p of row.path) ctx.lineTo(...map(p.mapped_xyz_mm));
+        }
+        ctx.stroke();
+        ctx.fillStyle = "#ffbe50";
+        ctx.beginPath();
+        ctx.arc(...map(this.state.oemFrame.mapped), 6, 0, Math.PI * 2);
+        ctx.fill();
+        this._animFrame = requestAnimationFrame(draw);
+        return;
+      }
       ctx.fillText("MetaBioFab D28 Unified 780 — 2D Schematic Fallback (WebGL Disabled)", 18, 28);
       for (const [id, st] of Object.entries(STATION_COORDS)) {
         if (!this.showLabels || !labelsForPreset(this.activePreset).includes(id)) continue;

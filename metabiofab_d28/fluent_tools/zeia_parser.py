@@ -628,7 +628,9 @@ def parse_gwl(text: str, source_path: str) -> ZeiaObject:
             continue
         params = {}
         if code in {"A", "D"} and len(fields) >= 9:
-            params = {"Labware": fields[1].strip(), "LiquidClass": fields[8].strip()}
+            # Legacy GWL names the liquid class immediately after the volume.
+            # Some exports include an extra field before the class.
+            params = {"Labware": fields[1].strip(), "LiquidClass": (fields[8] or fields[7]).strip()}
         command = "Wash" if code.startswith("W") else codes.get(code, code)
         obj.commands.append(CommandSummary(number, command, code, "GWL", parameters=params))
     return obj

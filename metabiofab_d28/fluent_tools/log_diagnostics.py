@@ -131,8 +131,8 @@ FAULT_RULES: list[dict[str, Any]] = [
     {
         "category": "liquid_submerge_insufficient",
         "actionable": True,
-        "description": "Insufficient liquid volume in source container to maintain configured submerge depth.",
-        "suggested_fix": "Replenish source trough/well volume or increase simulated initial liquid volume in the worktable/script.",
+        "description": "The controller reported that it could not maintain the configured submerge depth.",
+        "suggested_fix": "Compare the logged level detection, available volume and tracking records before attributing this to a low fill.",
         "patterns": [
             re.compile(r"insufficient liquid available to maintain submerge depth", re.IGNORECASE),
             re.compile(r"insufficient liquid.*submerge", re.IGNORECASE),
@@ -149,6 +149,20 @@ FAULT_RULES: list[dict[str, Any]] = [
             re.compile(r"(?:Acceleration|Deceleration).*(?:out of range|clamped|max value).*P\s*\d+", re.IGNORECASE),
             re.compile(r"plunger.*(?:accel|decel).*(?:out of range|clamped)", re.IGNORECASE),
         ],
+    },
+    {
+        "category": "pipetting_speed_clamped",
+        "actionable": True,
+        "description": "The controller limited a plunger speed request to its maximum.",
+        "suggested_fix": "Check the requested and applied speeds against the corresponding P-axis record.",
+        "patterns": [re.compile(r"Move parameter 'Speed' for 'P\s*\d+' axis.*out of range", re.I)],
+    },
+    {
+        "category": "pathfinder_queue_wait",
+        "actionable": False,
+        "description": "The simulator reported a delay in its motion planning queue.",
+        "suggested_fix": "Use the recorded waiting time separately from movement time.",
+        "patterns": [re.compile(r"^Waiting in queue took \d+ ms for (?:Update after MoveFree|PreparePathfinder)", re.I)],
     },
     {
         "category": "clld_nonconductive_tip",

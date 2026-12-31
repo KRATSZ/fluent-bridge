@@ -80,7 +80,7 @@
         <div class="hud-top-left">
           <div class="evidence-pill" id="evidencePill">
             <span class="evidence-dot"></span>
-            <span id="evidenceLabel">3D 预演</span>
+            <span id="evidenceLabel">模式 A · 规则三维预演</span>
             <span id="camLockBadge">· 固定机位</span>
           </div>
           <div class="hud-sub-pill hidden" id="hudRealSyncPill">
@@ -88,8 +88,24 @@
             <span>·</span>
             <span id="hudTimestampTag">—</span>
           </div>
+          <section id="oemHud" class="hidden" aria-label="原厂与数字孪生坐标对照">
+            <div class="oem-hud-title"><strong id="oemHudSource"></strong><span id="oemHudClock"></span></div>
+            <div id="oemHudAction"></div>
+            <table aria-label="原厂规划和数字孪生映射坐标，单位毫米">
+              <thead><tr><th id="oemPointKind">坐标 · mm</th><th>X</th><th>Y</th><th>Z</th></tr></thead>
+              <tbody>
+                <tr id="oemPlanXYZ"><th>原厂规划</th><td>—</td><td>—</td><td>—</td></tr>
+                <tr id="oemMappedXYZ"><th>孪生映射</th><td>—</td><td>—</td><td>—</td></tr>
+              </tbody>
+            </table>
+            <div class="oem-deltas">
+              <span>换算 Δ <b id="oemDelta"></b></span>
+              <span>终点与首报差 <b id="oemCompletionDelta"></b></span>
+            </div>
+          </section>
         </div>
 
+        <div id="oemLegend" class="hidden"><span>规划路径</span><span>当前目标</span><span>工具点</span></div>
         <div class="cam-bar">
           <div class="cam-group" id="camPresetGroup"></div>
           <button class="cam-lock-btn" id="btnCamLock">🔓 固定机位锁</button>
@@ -99,9 +115,14 @@
       <!-- Timeline Transport Bar -->
       <div class="transport-bar" id="transportBar">
         <div class="transport-row">
-          <button class="play-btn" id="btnPlayPause" aria-label="Play or Pause">▶</button>
+          <button class="step-btn" id="btnPrevStep" aria-label="上一步" title="上一步（←）"><svg viewBox="0 0 20 20"><path d="M4 3h2v14H4zm12 0v14L7 10z"/></svg></button>
+          <button class="play-btn" id="btnPlayPause" aria-label="播放或暂停" title="播放或暂停（空格）">▶</button>
+          <button class="step-btn" id="btnNextStep" aria-label="下一步" title="下一步（→）"><svg viewBox="0 0 20 20"><path d="M14 3h2v14h-2zM4 3l9 7-9 7z"/></svg></button>
           <span class="time-readout" id="timeReadout">00:00 / 00:45</span>
-          <input type="range" id="timelineSlider" min="0" max="45" step="0.1" value="0" />
+          <div class="timeline-track">
+            <input type="range" aria-label="回放时间轴" id="timelineSlider" min="0" max="45" step="0.1" value="0" />
+            <div id="oemTicks" aria-hidden="true"></div>
+          </div>
           <select class="speed-select" id="speedSelect" aria-label="Playback Speed">
             <option value="0.5">0.5×</option>
             <option value="1" selected>1.0×</option>
@@ -114,7 +135,6 @@
           <span id="tickerSub">Tecan Fluent 780 + D28 Mass Spec Island</span>
         </div>
       </div>
-      <ol id="oemStages" class="oem-stages hidden" aria-label="Sim2Real 四阶段"></ol>
     </section>
 
     <!-- Right Control & Telemetry Inspector -->
@@ -171,7 +191,7 @@
             </button>
             <button class="exp-tab" data-ds="island_real_run">
               <strong>空板整岛搬运</strong>
-              <span>58 条星磐事件 · 154.052s · 实拍同步</span>
+              <span>58 条星磐事件 · 154.052s · 归档回放</span>
             </button>
           </div>
         </div>
@@ -283,6 +303,20 @@
           <button class="btn-ghost" id="btnOemRefresh" title="GET /api/oem_validation · 仅读取已打包的校验记录">↻ 刷新收据</button>
         </header>
         <div id="oemContent" class="hidden">
+          <section class="oem-trajectory" aria-label="原厂轨迹回放">
+            <label for="oemTrajectorySelect">仿真轨迹</label>
+            <select id="oemTrajectorySelect" aria-label="选择原厂仿真轨迹"></select>
+            <div id="oemTrackSummary" class="oem-meta"></div>
+            <details id="oemMappingDetails">
+              <summary id="oemMappingTitle">坐标换算依据</summary>
+              <p id="oemMappingNote"></p>
+            </details>
+            <div class="oem-step-heading"><h3>ULF 规划</h3><button class="btn-ghost" id="btnOemWater" hidden>首孔吸液</button><span id="oemStepCounter"></span></div>
+            <div id="oemStepList" aria-label="点击步骤定位到规划终点"></div>
+            <div id="oemTargetInfo"></div>
+            <div id="oemPlanTarget" class="oem-meta"></div>
+          </section>
+          <h3 class="oem-audit-heading">原厂收据与诊断</h3>
           <section id="oemSimulations" aria-label="FluentControl -sim 原厂仿真收据"></section>
           <section class="oem-section">
             <h3>Fluent 780 原厂几何对齐</h3>
@@ -307,6 +341,7 @@
             <h3>fluent_tools 联调审计</h3>
             <div id="oemTools"></div>
           </section>
+          <ol id="oemStages" class="oem-stages hidden" aria-label="Sim2Real 四阶段"></ol>
         </div>
       </div>
     </aside>

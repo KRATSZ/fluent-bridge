@@ -17,9 +17,13 @@ python3 -m metabiofab_d28.sandbox.build_sandbox --from-sample --out-dir sandbox
 python3 -m metabiofab_d28.sandbox.serve --root . --port 8780
 ```
 
-打开 [本机 D28 沙盒](http://127.0.0.1:8780/sandbox/index.html)。A 用自然语言预演，B 回放三组脱敏记录，C 查看原厂仿真和诊断。界面默认显示离线归档。
+打开 [本机 D28 沙盒](http://127.0.0.1:8780/sandbox/index.html)。模式 A 预演自然语言指令，模式 B 回放三组脱敏记录。
 
-四阶段由预演、整岛交接检查、原厂仿真到实证回放。历史几何校准 31/44 项一致，三组 BVH 碰撞计数均为 0。1080 为 `PASSED_WITH_WARNINGS`，780 启动失败，共享工作台保护拦截了后续运行。以上结果不代表真机放行。
+[模式 C](http://127.0.0.1:8780/sandbox/index.html?mode=oem) 默认播放 **Fluent 780 -sim 八孔清水工作单**（`20261231T111536Z_D28_780_water8`）。41 段规划、127 个路径点、225 条完成位置与三维机械臂和坐标表同步显示。可直接跳到 [首孔排液](http://127.0.0.1:8780/sandbox/index.html?mode=oem&t=38.997&pause=1)，也可切换到 [1080 仿真](http://127.0.0.1:8780/sandbox/index.html?mode=oem&track=1080)。
+
+- 两次原厂仿真均为 `PASSED_WITH_WARNINGS`。780 在工作单时段内有 0 条错误、118 条警告。A1–H1 各 100 µL，吸液、排液指令各计 800 µL。体积未经实物测量。
+- 第七轮几何校准 **38/44** 项精确匹配，保留 6 项差异。单机及 GLB 回读、整岛 699 帧、历史回放三组 BVH 碰撞计数均为 0。780 原厂工作台另有 3 对静态包围盒重叠。
+- 浏览器仅读取归档，使用程序化模型。先前共享工作台启动失败的记录单列保留。独立仿真客户端默认禁止切换共享工作台。
 
 [English guide & 中文边界说明](docs/d28_digital_twin_sandbox.md) · ZEIA 解析、脚本检索、日志诊断、InfoPad 解析均可离线使用。
 

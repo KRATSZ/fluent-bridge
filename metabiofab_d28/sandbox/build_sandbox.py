@@ -46,6 +46,9 @@ def build_sandbox_data(repo_root: Path | None = None, out_dir: Path | None = Non
         "has_local_three_vendor": True, "renderer": "procedural",
         "live_state_file": "data/live_state.json", "oem_validation_file": "data/oem_validation.json",
         "real_sync_index": "data/real_sync/index.json", "preset_count": len(payloads["presets.json"]),
+        "oem_default_model": "780",
+        "oem_trajectory_models": [t["instrument_model"] for t in payloads["oem_validation.json"]["oem_sim_trajectories"]],
+        "deck_780_key_stations": payloads["deck_780_key_stations.json"],
         "evidence": evidence,
     }
 

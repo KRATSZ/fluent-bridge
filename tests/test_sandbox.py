@@ -79,11 +79,20 @@ class Samples(unittest.TestCase):
 
     def test_historical_boundary(self):
         data = read_oem_validation()
-        self.assertEqual(data["geometry"]["summary_counts"]["exact_matches"], 31)
+        self.assertEqual(data["geometry"]["summary_counts"]["exact_matches"], 38)
         self.assertEqual(len(data["geometry"]["comparisons"]), 44)
         self.assertEqual([r["bvh_hits"] for r in data["verification"].values()], [0] * 3)
         self.assertEqual(data["simulations"]["1080"]["status"], "PASSED_WITH_WARNINGS")
-        block = data["simulations"]["780"]
+        current = data["simulations"]["780"]
+        self.assertEqual(current["status"], "PASSED_WITH_WARNINGS")
+        self.assertTrue(current["method_started"] and current["workspace_unchanged"])
+        self.assertTrue(current["methods_unchanged"] and current["isolated"])
+        self.assertFalse(current["database_unchanged"])
+        self.assertEqual(len(current["worktable"]["static_box_overlaps"]), 3)
+        self.assertEqual(data["fluent_tools"]["infopad_parser"]["780"]["capture_scope"], "method_post_run")
+        log = data["fluent_tools"]["log_diagnostics"]["780"]
+        self.assertEqual((log["errors"], log["warnings"], sum(log["warning_categories"].values())), (0, 118, 118))
+        block = data["prior_780_startup"]["simulation"]
         self.assertFalse(block["workspace_unchanged"])
         self.assertFalse(block["method_started"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +100,35 @@ class Samples(unittest.TestCase):
             block["method_started"] = True
             path.write_text(compact(data), encoding="utf-8")
             self.assertRaises(ValueError, read_oem_validation, path)
+
+    def test_native_water_and_mapped_tracks(self):
+        native, mapped = read_oem_validation()["oem_sim_trajectories"]
+        self.assertEqual(native["run_id"], "20261231T111536Z_D28_780_water8")
+        self.assertEqual((native["step_count"], native["plan_vertex_count"], native["completed_position_count"]),
+                         (41, 127, 225))
+        self.assertEqual((len(native["initial_positions"]), native["paired_plan_count"]), (13, 39))
+        self.assertEqual(native["max_first_report_delta_mm"], 243.62)
+        self.assertEqual((mapped["instrument_model"], mapped["step_count"]), ("1080", 8))
+        self.assertTrue(all(p["mapping"] == "station_xy_translation" for p in mapped["waypoints"]))
+        water = [w for w in native["waypoints"] if w["action"] in ("Aspirate", "Dispense")]
+        self.assertEqual(len(water), 16)
+        self.assertEqual([w["well"] for w in water if w["action"] == "Dispense"], [c+"1" for c in "ABCDEFGH"])
+        self.assertTrue(all(w["volume_ul"] == 100 and w["completion_delta_mm"] == 0 for w in water))
+        self.assertEqual(native["waypoints"][23]["oem_xyz_mm"], [809.42, 377.98, 57])
+        manifest = read_public(REPO_ROOT / "sandbox/data/manifest.json")
+        self.assertEqual(manifest["oem_default_model"], "780")
+        self.assertEqual(manifest["oem_trajectory_models"], ["780", "1080"])
+
+    def test_reject_inconsistent_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.json"
+            for field, value in (("run_id", "different"), ("completed_position_count", 212),
+                                 ("well_count", 7), ("paired_plan_count", 41), ("aspirated_ul", 0)):
+                data = read_oem_validation()
+                data["oem_sim_trajectories"][0][field] = value
+                path.write_text(compact(data), encoding="utf-8")
+                with self.subTest(field=field):
+                    self.assertRaises(ValueError, read_oem_validation, path)
 
     def test_privacy_patterns_are_generic(self):
         for value in ("DESKTOP-EXAMPLE", "3" * 9, "user=example", "person@example.org"):

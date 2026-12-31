@@ -31,6 +31,68 @@ def inspect(data):
 
 
 class Simulator(unittest.TestCase):
+    def test_switch_needs_explicit_780(self):
+        cli = sim.build_arg_parser()
+        for command in ("run-sim", "read-infopad"):
+            args = [command, "--sim-config", sim.CONFIG_780]
+            self.assertFalse(cli.parse_args(args).allow_shared_workspace_switch)
+            self.assertTrue(cli.parse_args(args+["--allow-shared-workspace-switch"]).allow_shared_workspace_switch)
+        for preset in (None, sim.CONFIG_1080, "other.config"):
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.validate_shared_switch, preset, True)
+        self.assertRaises(sim.SimulationOnlyGuardError, sim.validate_shared_switch, sim.CONFIG_780, 1)
+        with patch.dict(os.environ, {}, clear=True), patch.object(sim, "_addresses") as resolve:
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.main, ["--mode", "real", "run-sim"])
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.main, ["run-sim", "--mode", "real"])
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.main, ["run-sim", "--sim-config", sim.CONFIG_780])
+            resolve.assert_not_called()
+
+    def test_default_denial_and_unknown_workspace_inventory(self):
+        client = sim.FluentOemSimClient()
+        for present in (1, None, True, -1, 2, "1", 0):
+            for allow in (False, True):
+                meta = {"orig_b64": "YQ==", "orig_sha256": sim.sha256_bytes(b"a"),
+                        "preset_sha256": sim.sha256_bytes(b"780"), "workspaces_present": present}
+                with patch.object(client, "run_ps_json", return_value=meta):
+                    if type(present) is int and (present == 0 or (present == 1 and allow)):
+                        checked = client._config_backup(sim.CONFIG_780, allow_shared_workspace_switch=allow)
+                        self.assertEqual(checked["backup"], b"a")
+                    else:
+                        self.assertRaises(sim.SimulationOnlyGuardError, client._config_backup,
+                                          sim.CONFIG_780, allow_shared_workspace_switch=allow)
+
+    def test_shared_copy_and_recovery_order(self):
+        client = sim.FluentOemSimClient()
+        state = dict(allow_shared_workspace_switch=True, requested_preset=sim.CONFIG_780, original_pid=1,
+                     orig_system_config_sha256="a"*64, target_preset_sha256="b"*64)
+        keys = ("BASE_WORKSPACE", "WORKSPACE", "METHOD", "SCRIPT", "VOLATILE", "CONFIG")
+        env = {f"FLUENT_SIM_{key}_ID": f"00000000-0000-4000-8000-{i:012d}" for i, key in enumerate(keys)}
+        owner = "OEMFluentConfig_" + "0"*32
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertRaises(sim.SimulationOnlyGuardError, client._switch_owner_ps, owner, state, 360, 900)
+        with patch.dict(os.environ, dict(env, FLUENT_SIM_MACHINE="SIM-EXAMPLE"), clear=True):
+            script = client._switch_owner_ps(owner, state, 360, 900)
+        body = script.split("$result = [ordered]@{restored_sha256=")[1]
+        ordered = ("Stop-FluentSim $initialPid", "Save-OemSnapshot", "Mount-SimCopies", "Open-DemoSelector",
+                   "Invoke-DemoSwitch", "Publish-Result $ready", "$result.phase = 'reverse'", "Restore-OemCatalogs",
+                   "$result.restarted_pid = Start-FluentSim", "$result.postflight = Test-OemCatalogs")
+        sequence = [body.index(word) for word in ordered]
+        self.assertEqual(sequence, sorted(sequence))
+        for value in (*env.values(), "SIM-EXAMPLE", "ArgumentList '-sim'", "Simulated", "working_files_exact"):
+            self.assertIn(value, script)
+        self.assertNotIn("Stop-Process", script)
+        self.assertNotIn("Stop-Service", script)
+
+    def test_proof_requires_matching_restored_catalogs(self):
+        owner = "OEMFluentConfig_" + "0"*32
+        restored = {key: dict(files=n, sha256=c*64)
+                    for key, n, c in (("database", 10, "d"), ("methods", 3, "a"), ("workspaces", 2, "b"))}
+        snapshot = dict(restored, verified=True, retained=True, path=sim.REMOTE_BACKUPS_ROOT + chr(92) + owner,
+                        system_config_sha256="e"*64, worklist_sha256="a"*64, database_backup_sha256="d"*64)
+        sim.verify_snapshot(snapshot, owner, "e"*64, restored)
+        for key in restored:
+            bad = dict(restored, **{key: {"files": 4, "sha256": "f"*64}})
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.verify_snapshot, snapshot, owner, "e"*64, bad)
+
     def test_only_simulation(self):
         self.assertEqual(sim.assert_simulation_only_mode(" SIM "), "sim")
         for mode in ("", None, "real", "simulation", "sim -real", "auto"):

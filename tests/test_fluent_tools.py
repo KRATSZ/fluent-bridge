@@ -16,6 +16,39 @@ from metabiofab_d28.fluent_tools import infopad_parser, log_diagnostics, script_
 
 
 class Tools(unittest.TestCase):
+    def test_water_only_worklist(self):
+        from metabiofab_d28.fluent_tools.sim_deck import water_worklist, PLATE, SOURCE
+
+        def row(kind, name, well):
+            return f"{kind};{name};;{name.split('[')[0]};{well};;100;Water Free Single;;1;\n"
+
+        data = "".join(row("A", SOURCE, 1) + row("D", PLATE, n) for n in range(1, 9)).encode()
+        rows = water_worklist(data)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual([r["well"] for r in rows[1::2]], list(range(1, 9)))
+        self.assertEqual(sum(r["volume_ul"] for r in rows[1::2]), 800)
+        for old, new in ((b"Water Free Single", b"other"), (b";;100;", b";;99;"), (b";;100;", b";;201;")):
+            self.assertRaises(ValueError, water_worklist, data.replace(old, new, 1))
+
+    def test_log_rotation_preserves_unique_message_ids(self):
+        from metabiofab_d28.fluent_tools.ulf_rollover import join_ulf_rotation
+
+        def row(n):
+            return f'<Log MsgID="{n}" TimeStamp="2026-12-31 19:24:50.00{n}" Severity="Info" Message="move"/>'.encode()
+
+        name = "LogFile 2026-12-31 00.39.18.161.ulf"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(name, b"<xmllog>\n " + row(7) + b"\n  " + row(8) + b"\n</xmllog>")
+        data = buf.getvalue()
+        merged, proof = join_ulf_rotation(name, data, 7, b"<xmllog>\n"+row(9))
+        self.assertTrue(proof["contiguous"])
+        self.assertEqual(proof["records"], 2)
+        self.assertEqual(merged.count(b"MsgID="), 2)
+        for broken in (row(8), row(10), row(9)+row(9)):
+            self.assertRaises(ValueError, join_ulf_rotation, name, data, 7, broken)
+
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

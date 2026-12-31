@@ -17,16 +17,23 @@ Open [the viewer](http://127.0.0.1:8780/sandbox/index.html). Stop the server wit
 |---|---|---|
 | [A · 自然语言预演](http://127.0.0.1:8780/sandbox/index.html?mode=nl) | Select a preset, move the timeline, export JSON. | A local ruleset turns text into a visual storyboard marked `non_operational`. |
 | [B · 真机回放](http://127.0.0.1:8780/sandbox/index.html?mode=replay&ds=m3_r1_ink_real_run&pause=1) | Choose the ink run and step through the OVER wells. | Follow 13 ownership segments and distinguish measurements from interpolated movements. |
-| [C · 原厂仿真与诊断](http://127.0.0.1:8780/sandbox/index.html?mode=oem) | Expand the geometry and ULF tables. | Review historical receipts alongside the paused A/B scene. Refresh reads the same summary. |
+| [C · 原厂仿真与诊断](http://127.0.0.1:8780/sandbox/index.html?mode=oem) | Follow the default Fluent 780 water run, step through wells or choose [1080](http://127.0.0.1:8780/sandbox/index.html?mode=oem&track=1080). | The playhead drives the 3D heads, coordinate table and log selection. Refresh only reads the bundled record. |
 
 ## Four stages of Sim2Real
 
 1. **Preview.** Inspect candidate motions visually. The simplified scene provides context and cannot establish reachability or collision clearance.
-2. **Check handoffs.** Of 44 historical geometry comparisons, 31 matched exactly, one showed a small difference and 12 showed larger gaps. Three archived BVH checks recorded zero hits each across 200 standalone frames, 699 island frames and 196 replay poses. The browser does not repeat those checks.
-3. **Review OEM simulation.** Fluent 1080 finished with `PASSED_WITH_WARNINGS`. The historical reparse counted 750 ULF records, 40 warnings, nine actionable warnings and zero errors. Its 15 pipetting steps differ from the original receipt’s 31 steps and 747 records. Fluent 780 reached the Simulated UI but failed at startup on a worktable size mismatch. The system configuration digest was restored. Shared workspaces changed. The guard blocked a subsequent switch. No 780 worklist was uploaded, loaded or run.
+2. **Check handoffs.** Round 7 matched 38/44 OEM dimensions exactly. Six differences remain in the gantry rail, combined arm span, RGA, FCA and MCA96 heights and FCA tip length. The three archived BVH checks recorded zero hits. Standalone checks cover 200 mesh frames, 360 drive frames and 200 GLB readback frames. The island and historical replay checks cover 699 frames and 196 poses. The browser does not repeat these tests.
+3. **Review OEM simulation.** Fluent 780 and Fluent 1080 both finished with `PASSED_WITH_WARNINGS`. The 1080 reparse counted 750 ULF records, 40 warnings, nine actionable warnings and zero errors. Its 15 pipetting steps differ from the original receipt’s 31 steps and 747 records.
 4. **Compare against observations.** The water and island runs have 96 measured wells each. The ink run has 84 measurements and 12 `OVER` values stored as null. The island track has 58 events and no Fluent dispense. Use differences to revise the next preview. No stage grants permission to run hardware.
 
-**校验边界**　31/44 是历史几何比对结果，3×0 BVH 仅覆盖上述采样范围。1080 带警告通过，780 启动失败且共享工作台发生变化，保护拦截了后续操作。还原配置文件不能证明工作台也已还原。程序化模型、原厂仿真和现场实测分别展示。墨水板的 12 个超量程孔无有效数值，剩余 39 支吸头由 80 减 41 推算，缺少运行后界面读数。
+## Reading the 780 trajectory
+
+**八孔清水**　模式 C 默认播放 `20261231T111536Z_D28_780_water8`，数据来自这次原厂 `-sim` 日志。41 段规划共 127 个路径点，另有 225 条位置回报。可按空格暂停，左右键逐段定位，也可直接查看 [A1 排液](http://127.0.0.1:8780/sandbox/index.html?mode=oem&t=38.997&pause=1)。吸排各 800 µL 是指令量。模型耗材位置与本次仿真台面尚未对齐。几何精确匹配 38/44，三组 BVH 均为零仅适用于各自采样范围。
+
+- **Motion.** The export retains 41 plans, 127 path vertices and 225 completion positions. Thirteen positions precede their arm’s first plan. The remaining 212 attach by arm and time to 39 plans. Two replans lack a completion. Playback interpolates time along original polylines, including an illustrative end time for those two segments. The 780 view projects XYZ directly. The tool marker represents the reported MCA384 point independently of the MCA96 geometry. The 1080 view uses station-based XY translations and preserves Z.
+- **Differences.** Mapping Δ measures coordinate translation. The other distance compares a plan endpoint with the first same-arm return. It was zero for 37 of the 39 paired plans, including all 16 liquid actions. The other two first returns differed by 65 and 243.62 mm. Subsequent returns reached both endpoints. These comparisons cannot measure physical accuracy.
+- **Method.** Eight aspirations and eight dispenses of 100 µL each moved a commanded 800 µL to A1–H1. Across 2,211 method-window records, there were zero errors and 118 warnings. Acceleration limits account for 48, unavailable simulated hardware interfaces for 26, speed limits for 24, inhibited path evasion for 8, insufficient submersion for 8, path queue waits for 2 and end-of-run notifications for 2. Two `method_post_run` InfoPad samples cover three tabs and show zero native messages. The panel and the ULF log have different coverage.
+- **Boundaries.** A separate worktable check found three static bounding-box overlaps and no X-limit violations across 59 components. The earlier startup-only failure changed shared workspaces and never ran a method. The successful run used explicitly authorized isolated copies. Configuration and worklist hashes matched after restoration, as did workspace and method fingerprints. The database as a whole changed. Separate switch/startup, reverse-switch and restored-1080 startup windows logged 81, 78 and 3 errors respectively. These are outside the method count.
 
 The viewer labels recorded events, local worklists and reader observations **L1**, derived counts and scheduled timing **L2**, and interpolated motion **L3**. A local worklist does not prove that each operation ran. The public manifest hashes six sanitized JSON files only. Original XML, logs, media, software and vendor geometry are excluded. The original files cannot be independently revalidated from the bundle.
 
@@ -62,9 +69,17 @@ The simulator client checks a pre-exported snapshot. For example, with a local s
 python3 -m metabiofab_d28.real_sync.fluent_oem_sim_client --snapshot FILE --mode sim --sim-config 1080_liqFCA_MCA_RGA.config
 ```
 
-It requires one verified interactive SystemSW process with the exact `-sim` argument, an idle EDIT window, a matching `Simulated` preset, consistent digests and a complete InfoPad without blocking errors. Missing evidence blocks the check. Preset changes are refused even with an empty workspace inventory. There is no method execution or configuration write.
+It requires one verified interactive SystemSW process with the exact `-sim` argument, an idle EDIT window, a matching `Simulated` preset, consistent digests and a complete InfoPad without blocking errors. Missing evidence blocks the check. Snapshot checks refuse preset changes even with an empty workspace inventory. These checks cannot start a method or write a configuration.
 
 Optional `--remote` replaces `--snapshot FILE` and lazily imports Paramiko. It only reads `fluent-sim-snapshot.json` over SFTP from the explicitly configured simulator account. Set `FLUENT_SIM_HOST`, `FLUENT_SIM_USER`, `FLUENT_SIM_KEY` (key file location) and `FLUENT_BLOCKED_REAL_HOSTS` (comma-separated names or addresses). Use an independently verified simulator and pre-trusted SSH host key. The default endpoint is disabled. A snapshot describes one instant and cannot certify the present state.
+
+## Separate simulator CLI
+
+The web server cannot invoke the simulator. The optional command-line subcommands `probe`, `export-worktable`, `read-infopad` and `run-sim` require a dedicated simulator. Review available arguments with `python3 -m metabiofab_d28.real_sync.fluent_oem_sim_client run-sim --help`. The offline viewer and tests need none of these settings.
+
+The runner needs Paramiko and the endpoint variables above, a nonempty real-host exclusion list and `FLUENT_SIM_MACHINE` matching the simulator’s Windows computer name. Configure `FLUENT_SIM_BRIDGE_ROOT` on that machine for the simulator account. Keep all values and any raw receipts, archives and logs outside the repository. The host key must already be trusted. A missing identity, blocked address, non-simulation mode, ambiguous SystemSW process or mismatched `Simulated` UI blocks the corresponding operation.
+
+For a shared 1080 catalog, the switch is denied by default. `--allow-shared-workspace-switch` applies only to the explicit `780_liqFCA_MCA_RGA.config` preset on `read-infopad` or `run-sim`. The owner checks a retained backup, isolates the workspace and method copies before switching, then restores the original catalogs and verifies their fingerprints. Unknown inventory still blocks the switch. The shared run is restricted to the expected water carrier. Site identifiers are UUIDs supplied locally through `FLUENT_SIM_BASE_WORKSPACE_ID`, `FLUENT_SIM_WORKSPACE_ID`, `FLUENT_SIM_METHOD_ID`, `FLUENT_SIM_SCRIPT_ID`, `FLUENT_SIM_VOLATILE_ID` and `FLUENT_SIM_CONFIG_ID`. No site identifiers or machine defaults ship here. Local unit tests exercise guards and recovery evidence with fixtures. They do not qualify an installation for hardware use.
 
 ## Reproducibility
 

@@ -15,7 +15,7 @@ import {
   D28IslandEngine,
   STATION_COORDS,
 } from "./island_3d.js";
-import { initOemPanel, updateOemTwin } from "./sandbox.js";
+import { initOemPanel, updateOemTwin, renderOemTrack, sampleOemFrame, showOemFrame } from "./sandbox.js";
 
 const EVIDENCE_BADGES = {
   // Real-Sync L1 / L2 / L3 taxonomy
@@ -69,6 +69,7 @@ const DATASET_ALIASES = {
 const state = {
   mode: "nl",
   inspectedMode: null,
+  oemTracks: [], oemTrack: null, oemTime: 0,
   playing: false,
   speed: 1.0,
   currentTime: 0,
@@ -1265,16 +1266,46 @@ function stepFluentTransfer(delta) {
 /* ---------- Mode Switching & Playback Loop ---------- */
 const modeTabs = { nl: "btnModeNL", replay: "btnModeReplay", oem: "btnModeOEM" };
 
-function showInspectionBadge() {
+function selectCamera(id, instant = false) {
+  for (const b of document.querySelectorAll("#camPresetGroup .cam-btn")) {
+    b.classList.toggle("active", b.dataset.cam === id);
+  }
+  engine.setCameraPreset(id, instant);
+}
+
+function selectOemTrack(model, preserve = false) {
+  const old = state.oemTrack;
+  const track = state.oemTracks.find(t => t.instrument_model === model) || state.oemTracks[0] || null;
+  state.oemTrack = track;
+  if (!preserve || old?.instrument_model !== track?.instrument_model) state.oemTime = 0;
+  renderOemTrack(track, jumpOemStep);
+  if (state.mode === "oem") enterOemPlayback(preserve && old ? state.playing : true);
+}
+
+function enterOemPlayback(autoplay = true) {
+  const track = state.oemTrack;
+  state.playing = Boolean(track && autoplay && state.oemTime < track.duration_sec);
+  lastTickMs = performance.now();
+  state.duration = track?.duration_sec || 0;
+  state.currentTime = Math.min(state.oemTime, state.duration);
+  engine.setOemTrack(track);
   $("hudRealSyncPill").classList.add("hidden");
-  $("evidencePill").style.setProperty("--status", "var(--accent)");
-  $("evidenceLabel").textContent = `几何检视 · ${$("assetModeLabel").textContent} · 已暂停`;
+  $("evidencePill").style.setProperty("--status", "var(--oem-warn)");
+  $("evidenceLabel").textContent = track ? "模式 C · 原厂 -sim 规划轨迹驱动" : "模式 C · 无可用原厂轨迹";
+  $("oemHud").classList.toggle("hidden", !track);
+  $("oemLegend").classList.toggle("hidden", !track || !engine.webglReady);
+  $("transportBar").classList.toggle("hidden", !track);
+  if (track && !engine.cameraLocked) selectCamera("fluent_deck");
+  updatePlayButton();
+  updateTimelineBounds();
+  evaluateCurrentFrame();
 }
 
 function setMode(nextMode) {
   if (nextMode === state.mode) return;
   const previous = state.mode;
   state.mode = nextMode;
+  document.body.dataset.mode = nextMode;
   for (const [name, id] of Object.entries(modeTabs)) {
     const selected = nextMode === name;
     const tab = $(id);
@@ -1283,16 +1314,25 @@ function setMode(nextMode) {
     $(tab.getAttribute("aria-controls")).classList.toggle("hidden", !selected);
   }
   document.querySelector(".inspector-col").scrollTop = 0;
-  $("transportBar").classList.toggle("hidden", nextMode === "oem");
   $("oemStages").classList.toggle("hidden", nextMode !== "oem");
   state.playing = false;
-  updatePlayButton();
   if (nextMode === "oem") {
-    state.inspectedMode = previous;
-    showInspectionBadge();
+    state.inspectedMode = { mode: previous, time: state.currentTime, duration: state.duration, camera: engine.activePreset };
+    enterOemPlayback();
     return;
   }
-  const returning = previous === "oem" && state.inspectedMode === nextMode;
+  const returning = previous === "oem" && state.inspectedMode.mode === nextMode;
+  if (previous === "oem") {
+    state.oemTime = state.currentTime;
+    engine.setOemTrack(null);
+    $("oemHud").classList.add("hidden");
+    $("oemLegend").classList.add("hidden");
+    $("transportBar").classList.remove("hidden");
+    if (!engine.cameraLocked) selectCamera(state.inspectedMode.camera);
+    state.currentTime = returning ? state.inspectedMode.time : 0;
+    state.duration = state.inspectedMode.duration;
+  }
+  updatePlayButton();
   if (nextMode === "nl") {
     if (state.storyboard) {
       state.duration = state.storyboard.total_duration_sec;
@@ -1301,6 +1341,7 @@ function setMode(nextMode) {
       evaluateStoryboardAt(state.storyboard, state.currentTime);
     }
   } else if (returning) {
+    updateTimelineBounds();
     evaluateReplayAt(state.activeDatasetId, state.currentTime);
   } else {
     loadReplayDataset(state.activeDatasetId);
@@ -1309,37 +1350,92 @@ function setMode(nextMode) {
 
 function updatePlayButton() {
   $("btnPlayPause").textContent = state.playing ? "❚❚" : "▶";
+  $("btnPlayPause").setAttribute("aria-pressed", String(state.playing));
   if (engine) engine.applyState({ isPlaying: state.playing, timelineTimeSec: state.currentTime });
+
+}
+
+function evaluateCurrentFrame() {
+  if (state.mode === "nl") evaluateStoryboardAt(state.storyboard, state.currentTime);
+  else if (state.mode === "replay") evaluateReplayAt(state.activeDatasetId, state.currentTime);
+  else if (state.oemTrack) {
+    state.oemTime = state.currentTime;
+    const frame = sampleOemFrame(state.oemTrack, state.currentTime);
+    engine.applyState({ timelineTimeSec: state.currentTime, isPlaying: state.playing,
+      activeStation: frame.target.station,
+      activeDevice: frame.target.arm, oemFrame: frame });
+    showOemFrame(state.oemTrack, frame, state.currentTime);
+  }
+}
+
+function seek(t, pause = true) {
+  state.currentTime = Math.max(0, Math.min(state.duration, t));
+  if (pause) state.playing = false;
+  updatePlayButton();
+  syncTimelineUI();
+  evaluateCurrentFrame();
+}
+
+function togglePlayback() {
+  if (!state.duration) return;
+  if (!state.playing && state.currentTime >= state.duration) seek(0);
+  state.playing = !state.playing;
+  lastTickMs = performance.now();
+  updatePlayButton();
+}
+
+function jumpOemStep(index) {
+  const row = state.oemTrack?.waypoints[index];
+  if (!row || state.mode !== "oem") return;
+  if (!engine.cameraLocked && (engine.activePreset !== "fluent_deck" || engine.userOrbited)) selectCamera("fluent_deck");
+  seek(row.t_sec);
+}
+
+function stepTimeline(delta) {
+  if (state.mode === "oem") {
+    if (!state.oemTrack) return;
+    const { index } = sampleOemFrame(state.oemTrack, state.currentTime);
+    jumpOemStep(Math.max(0, Math.min(state.oemTrack.step_count - 1, index + delta)));
+    return;
+  }
+  const steps = state.mode === "nl"
+    ? state.storyboard?.steps.map(s => s.t_start_sec)
+    : state.compiledTimelines[state.activeDatasetId]?.timelineItems.map(s => s.replay_t);
+  if (!steps?.length) return;
+  const times = [...new Set([0, ...steps])].sort((a, b) => a - b);
+  const i = times.findLastIndex(t => t <= state.currentTime + 1e-6);
+  seek(times[Math.max(0, Math.min(times.length - 1, i + delta))]);
 }
 
 function updateTimelineBounds() {
   const slider = $("timelineSlider");
-  slider.max = String(Math.max(1, state.duration));
+  slider.step = state.mode === "oem" ? "0.001" : "0.1";
+  slider.max = String(state.duration || 1);
   syncTimelineUI();
 }
 
 function syncTimelineUI() {
   $("timelineSlider").value = String(state.currentTime);
-  $("timeReadout").textContent = `${fmtSec(state.currentTime)} / ${fmtSec(state.duration)}`;
+  const clock = state.mode === "oem" ? s => s.toFixed(2) + "s" : fmtSec;
+  $("timeReadout").textContent = clock(state.currentTime) + " / " + clock(state.duration);
 }
 
 function playbackLoop(now) {
-  const dt = Math.min(0.1, (now - lastTickMs) / 1000);
+  const elapsed = Math.max(0, (now - lastTickMs) / 1000);
+  const dt = state.mode === "oem" ? elapsed : Math.min(0.1, elapsed);
   lastTickMs = now;
-  if (state.playing && state.mode !== "oem") {
+  if (state.playing) {
     state.currentTime += dt * state.speed;
     if (state.currentTime >= state.duration) {
       state.currentTime = state.mode === "nl" ? 0 : state.duration;
-      if (state.mode === "replay") {
+      if (state.mode !== "nl") {
         state.playing = false;
         updatePlayButton();
       }
     }
     syncTimelineUI();
-    if (state.mode === "nl") evaluateStoryboardAt(state.storyboard, state.currentTime);
-    else evaluateReplayAt(state.activeDatasetId, state.currentTime);
+    evaluateCurrentFrame();
   }
-  requestAnimationFrame(playbackLoop);
 }
 
 /* ---------- Bootstrap ---------- */
@@ -1392,19 +1488,23 @@ async function init() {
   $("btnLiveAutoPoll").addEventListener("click", () => setLiveAutoPoll(!state.liveAutoPoll));
 
   // Transport Controls
-  $("btnPlayPause").addEventListener("click", () => {
-    state.playing = !state.playing;
-    updatePlayButton();
+  $("btnPlayPause").addEventListener("click", togglePlayback);
+  $("btnPrevStep").addEventListener("click", () => stepTimeline(-1));
+  $("btnNextStep").addEventListener("click", () => stepTimeline(1));
+  $("oemTrajectorySelect").addEventListener("change", e => selectOemTrack(e.target.value));
+  document.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || e.target.isContentEditable ||
+        e.target.closest("textarea,select,video,input:not([type=range])")) return;
+    if (!["Space", "ArrowLeft", "ArrowRight"].includes(e.code)) return;
+    e.preventDefault();
+    if (e.code === "Space") {
+      if (!e.repeat) togglePlayback();
+    } else stepTimeline(e.code === "ArrowLeft" ? -1 : 1);
   });
   $("speedSelect").addEventListener("change", (e) => {
     state.speed = Number(e.target.value) || 1.0;
   });
-  $("timelineSlider").addEventListener("input", (e) => {
-    state.currentTime = Number(e.target.value) || 0;
-    syncTimelineUI();
-    if (state.mode === "nl") evaluateStoryboardAt(state.storyboard, state.currentTime);
-    else evaluateReplayAt(state.activeDatasetId, state.currentTime);
-  });
+  $("timelineSlider").addEventListener("input", e => seek(Number(e.target.value), state.mode === "oem"));
 
   // Mode A Compile & JSON Export
   $("nlPrompt").value = PRESET_SCENARIOS[0].prompt;
@@ -1464,11 +1564,20 @@ async function init() {
   }
 
   await refreshLiveTwinState();
-  initOemPanel(manifestResp, state.hasSandboxServer);
+  engine.deckStations = manifestResp?.deck_780_key_stations?.stations;
+  const params = new URLSearchParams(window.location.search);
+  const loadOem = initOemPanel(manifestResp, state.hasSandboxServer, tracks => {
+    state.oemTracks = tracks;
+    selectOemTrack(state.oemTrack?.instrument_model || params.get("track") || manifestResp?.oem_default_model || "780", true);
+  });
+
   compileAndLoadPrompt(PRESET_SCENARIOS[0].prompt, PRESET_SCENARIOS[0].id);
   const tabs = Object.values(modeTabs).map($);
   for (const [name, id] of Object.entries(modeTabs)) {
-    $(id).addEventListener("click", () => setMode(name));
+    $(id).addEventListener("click", event => {
+      setMode(name);
+      if (event.detail) event.currentTarget.blur(); // Pointer selection leaves ←/→ for playback.
+    });
     $(id).addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
       event.preventDefault();
@@ -1481,7 +1590,6 @@ async function init() {
   $("liveOemStatus").addEventListener("click", () => setMode("oem"));
 
   // Deep-link URL params (?mode=nl|replay|oem&ds=...&cam=...&lock=1&t=...&pause=1)
-  const params = new URLSearchParams(window.location.search);
   const qCam = params.get("cam") === "fluent" ? "fluent_deck" : params.get("cam");
   if (qCam && Object.hasOwn(CAMERA_PRESETS, qCam)) {
     document.querySelectorAll("#camPresetGroup .cam-btn").forEach((b) => {
@@ -1496,7 +1604,10 @@ async function init() {
     $("camLockBadge").classList.add("visible");
   }
   if (params.get("mode") === "oem") {
+    await loadOem;
     setMode("oem");
+    if (qCam && Object.hasOwn(CAMERA_PRESETS, qCam)) selectCamera(qCam, true);
+    if (params.has("t")) seek(Number(params.get("t")) || 0, params.get("pause") === "1");
   } else if (params.get("mode") === "replay") {
     const qDs = params.get("ds");
     const mappedDs = qDs ? (DATASET_ALIASES[qDs] || qDs) : null;
@@ -1518,7 +1629,7 @@ async function init() {
   }
 
   updatePlayButton();
-  requestAnimationFrame(playbackLoop);
+  engine.beforeRender = playbackLoop;
 }
 
 init();
