@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MetaBioFab D28 · Unified 780 Interactive 3D Sandbox</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' font-weight='bold' text-anchor='middle' fill='white'%3ED28%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="assets/sandbox.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three.module.js",
+      "three/addons/controls/OrbitControls.js": "./vendor/OrbitControls.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">D28</div>
+      <div>
+        <h1 class="brand-title">MetaBioFab D28 · Unified 780 交互沙盒</h1>
+        <div class="brand-sub">Tecan Fluent 780 · D28 质谱岛</div>
+      </div>
+    </div>
+
+    <div class="mode-switch" role="tablist" aria-label="Sandbox Mode">
+      <button class="mode-btn active" id="btnModeNL" role="tab" aria-selected="true" aria-controls="panelNL">模式 A · 自然语言 3D 预演</button>
+      <button class="mode-btn" id="btnModeReplay" role="tab" aria-selected="false" aria-controls="panelReplay">模式 B · 真机对齐实验回放</button>
+      <button class="mode-btn" id="btnModeOEM" role="tab" aria-selected="false" aria-controls="panelOEM">模式 C · 原厂仿真与诊断</button>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn-ghost active" id="btnLabels">工位标签</button>
+      <button class="btn-ghost active" id="btnEnclosure">安全外罩</button>
+      <button class="btn-ghost" id="btnTheme">☀ 浅色实验室</button>
+    </div>
+  </header>
+
+  <!-- Compact Live Read-Only Twin Status Strip -->
+  <section class="live-twin-bar" id="liveTwinBar" aria-label="Live Read-Only Twin Status">
+    <div class="live-twin-items">
+      <span class="live-mode-pill" id="liveTwinModeBadge" title="只读实时孪生状态（不向真机发送任何控制指令）">
+        <span class="live-dot" id="liveTwinDot"></span>
+        <span id="liveTwinModeText">离线归档回退 · 只读模式</span>
+      </span>
+      <span class="live-kv">
+        <span class="live-k">Fluent</span>
+        <strong id="liveFluentStatus">Offline</strong>
+      </span>
+      <span class="live-kv">
+        <span class="live-k">27/4 吸头</span>
+        <strong id="liveTipRemaining">39 支（推算）</strong>
+      </span>
+      <span class="live-kv live-kv-audit">
+        <span class="live-k">最新 AuditTrail</span>
+        <strong id="liveAuditEvent">—</strong>
+      </span>
+      <span class="live-kv">
+        <span class="live-k">星磐在跑 / 板位</span>
+        <strong id="liveSynpanStatus">0 任务 · 33/4 占用</strong>
+      </span>
+      <button class="oem-indicator" id="liveOemStatus" title="查看原厂几何校准和仿真收据" aria-controls="panelOEM">OEM · 读取中</button>
+    </div>
+    <div class="live-twin-actions">
+      <span class="live-updated-at" id="liveUpdatedAt"></span>
+      <button class="live-mini-btn" id="btnLiveRefresh" title="刷新只读状态">↻ 刷新</button>
+      <button class="live-mini-btn" id="btnLiveAutoPoll" title="开启或关闭 5 秒自动轮询本地只读桥">自动轮询</button>
+    </div>
+  </section>
+
+  <div class="workspace">
+    <!-- Left/Main 3D Interactive Viewport -->
+    <section class="viewport-col">
+      <div class="canvas-stage">
+        <canvas id="viewport3d"></canvas>
+        <div class="labels-layer" id="labelsLayer"></div>
+
+        <div class="hud-top-left">
+          <div class="evidence-pill" id="evidencePill">
+            <span class="evidence-dot"></span>
+            <span id="evidenceLabel">3D 预演</span>
+            <span id="camLockBadge">· 固定机位</span>
+          </div>
+          <div class="hud-sub-pill hidden" id="hudRealSyncPill">
+            <span id="hudOwnerTag">fluent_33_4</span>
+            <span>·</span>
+            <span id="hudTimestampTag">—</span>
+          </div>
+        </div>
+
+        <div class="cam-bar">
+          <div class="cam-group" id="camPresetGroup"></div>
+          <button class="cam-lock-btn" id="btnCamLock">🔓 固定机位锁</button>
+        </div>
+      </div>
+
+      <!-- Timeline Transport Bar -->
+      <div class="transport-bar" id="transportBar">
+        <div class="transport-row">
+          <button class="play-btn" id="btnPlayPause" aria-label="Play or Pause">▶</button>
+          <span class="time-readout" id="timeReadout">00:00 / 00:45</span>
+          <input type="range" id="timelineSlider" min="0" max="45" step="0.1" value="0" />
+          <select class="speed-select" id="speedSelect" aria-label="Playback Speed">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="2">2.0×</option>
+            <option value="4">4.0×</option>
+          </select>
+        </div>
+        <div class="active-ticker">
+          <strong id="tickerAction">准备就绪 / Ready</strong>
+          <span id="tickerSub">Tecan Fluent 780 + D28 Mass Spec Island</span>
+        </div>
+      </div>
+      <ol id="oemStages" class="oem-stages hidden" aria-label="Sim2Real 四阶段"></ol>
+    </section>
+
+    <!-- Right Control & Telemetry Inspector -->
+    <aside class="inspector-col">
+      <!-- MODE A: Natural Language -> Non-Operational 3D Previz -->
+      <div id="panelNL" role="tabpanel" aria-labelledby="btnModeNL">
+        <div class="panel-card" style="margin-bottom:12px">
+          <h3>
+            <span>实验描述</span>
+            <button class="btn-primary" id="btnCompileNL">编译并预演</button>
+          </h3>
+          <textarea id="nlPrompt" placeholder="输入中文或英文实验流程描述（支持 Fluent 780 FCA/MCA96/RGA、大族机械臂、转向台、Infinite 200 PRO、Hettich 离心机、Brooks XPeel）..."></textarea>
+        </div>
+
+        <div class="panel-card" style="margin-bottom:12px">
+          <h3><span>预设场景</span></h3>
+          <div class="preset-list" id="presetList"></div>
+        </div>
+
+        <div class="panel-card" style="margin-bottom:12px">
+          <h3>
+            <span>编译动作序列</span>
+            <span id="nlStepCount" style="font-size:11px;color:var(--muted)"></span>
+          </h3>
+          <div class="step-list" id="nlStepList"></div>
+        </div>
+
+        <div class="panel-card">
+          <h3>
+            <span>storyboard.json</span>
+            <button class="btn-ghost" id="btnDownloadJson">下载 JSON</button>
+          </h3>
+          <div class="story-meta">离线预演 · 不连接设备 · <span id="assetModeLabel">程序化模型</span></div>
+          <pre class="json-box" id="storyboardJsonBox"></pre>
+        </div>
+      </div>
+
+      <!-- MODE B: Real-Sync Experiment Replay -->
+      <div id="panelReplay" class="hidden" role="tabpanel" aria-labelledby="btnModeReplay">
+        <!-- Real-Sync Experiment Switcher -->
+        <div class="panel-card" style="margin-bottom:10px">
+          <h3>
+            <span>真机实验切换器 / Real-Sync Replay</span>
+            <span class="ev-tag" id="rsEvidenceBadge">L1_AUDIT_TRAIL</span>
+          </h3>
+          <div class="exp-switcher" id="datasetTabs">
+            <button class="exp-tab active" data-ds="m2_water_real_run">
+              <strong>M2 清水真机闭环</strong>
+              <span>2026-12-27 · 40.814s + 176.9s + 9.137s · 96/96 Measured</span>
+            </button>
+            <button class="exp-tab" data-ds="m3_r1_ink_real_run">
+              <strong>M3 首轮蓝墨水</strong>
+              <span>2026-12-28 · 230.383s · 27/4 80→39 · 84 Measured + 12 OVER</span>
+            </button>
+            <button class="exp-tab" data-ds="island_real_run">
+              <strong>空板整岛搬运</strong>
+              <span>58 条星磐事件 · 154.052s · 实拍同步</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 13-Segment Single-Plate Ownership & Real Timestamp -->
+        <div class="panel-card" id="realSyncTelemetryCard" style="margin-bottom:10px">
+          <h3>
+            <span>单板 13 段归属与真实时间戳</span>
+            <span class="mono-meta" id="rsRealTimestamp">—</span>
+          </h3>
+          <div class="rs-duration-row">
+            <span id="rsRealDuration">—</span>
+            <span id="rsCurrentOwnerPill" class="owner-pill">fluent_33_4</span>
+          </div>
+          <div class="ownership-strip" id="ownership13Strip"></div>
+          <div class="ownership-caption" id="ownership13Caption">—</div>
+        </div>
+
+        <!-- Fluent Pipetting Real-Time Stepper Card -->
+        <div class="panel-card" id="fluentStepperCard" style="margin-bottom:10px">
+          <h3>
+            <span>Fluent 移液实时步进 / GWL</span>
+            <span class="stepper-hdr-right">
+              <span class="ev-tag ev-tag-sm" id="fluentGwlBadge">L1_GWL_LOCAL</span>
+              <span class="mono-meta" id="fluentStepCounter">Step 0/8</span>
+            </span>
+          </h3>
+          <div id="fluentNotExecutedNote" class="empty-note hidden">
+            本实验为空板整岛闭环验证，未执行 Fluent 机内加液步骤（段 1–2 标记 executed=false）。
+          </div>
+          <div id="fluentStepperBody">
+            <div class="stepper-nav">
+              <button class="btn-ghost btn-xs" id="btnPrevGwlStep">◀ 上一步</button>
+              <span class="stepper-action-text" id="fsAction">LoadWorklist</span>
+              <button class="btn-ghost btn-xs" id="btnNextGwlStep">下一步 ▶</button>
+            </div>
+            <div class="telemetry-grid">
+              <div class="t-cell">
+                <span class="t-label">源槽位 (33/5)</span>
+                <strong id="fsSource">33/5 · Ch1</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-label">目标孔位 (33/4)</span>
+                <strong id="fsDestWell">A1</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-label">移液体积</span>
+                <strong id="fsVolume">200.0 µL</strong>
+              </div>
+              <div class="t-cell">
+                <span class="t-label">Z 高度 (吸 / 吐)</span>
+                <strong id="fsZHeight">14.2 / 19.4 mm</strong>
+              </div>
+            </div>
+            <div class="tip-counter-box" id="tipCounterBox">
+              <div class="tip-counter-top">
+                <span>27/4 吸头余量：<strong id="fsTipRemaining">88</strong> 支 <span class="mono-meta" id="fsTipWell"></span></span>
+                <span class="mono-meta" id="fsTipRange">88 → 80</span>
+              </div>
+              <div class="tip-bar-track">
+                <div class="tip-bar-fill" id="fsTipBarFill" style="width:91.6%"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- M3-R1 Fault & Recovery Card (shown on M3-R1) -->
+        <div class="panel-card fault-card hidden" id="faultRecoveryCard" style="margin-bottom:10px">
+          <h3>
+            <span>故障与安全恢复记录</span>
+            <span class="ev-tag ev-tag-warn">12 OVER · RECOVERED</span>
+          </h3>
+          <div class="fault-body" id="faultRecoveryBody"></div>
+        </div>
+
+        <!-- 96-Well OD600 Raw XML Heatmap -->
+        <div class="panel-card" style="margin-bottom:10px">
+          <h3>
+            <span>96 孔 OD600 原始 XML 热图</span>
+            <span class="ev-tag ev-tag-sm">L1_RAW_XML</span>
+          </h3>
+          <div class="plate-summary-bar" id="plateSummaryBar">—</div>
+          <div class="plate-controls" id="plateModeControls"></div>
+          <div class="plate-grid" id="plateGrid"></div>
+          <div class="well-detail" id="wellDetailBox">点击任意孔位查看精确 OD600 读数。</div>
+        </div>
+
+        <!-- Timeline Events / Steps -->
+        <div class="panel-card" style="margin-bottom:10px">
+          <h3>
+            <span>时间轴事件与步序回执</span>
+            <span class="mono-meta" id="replayEventCount"></span>
+          </h3>
+          <div class="step-list" id="replayEventList"></div>
+        </div>
+
+        <!-- Evidence Gaps & Blind Spots -->
+        <div class="panel-card">
+          <h3><span>数据缺口与证据边界声明 / Data Gaps</span></h3>
+          <ul class="blind-note-list" id="replayBlindSpots"></ul>
+        </div>
+      </div>
+      <div id="panelOEM" class="hidden" role="tabpanel" aria-labelledby="btnModeOEM">
+        <header class="oem-header">
+          <div>
+            <h2>原厂仿真与诊断</h2>
+            <div class="oem-meta" id="oemSource" role="status">正在读取校验记录…</div>
+          </div>
+          <button class="btn-ghost" id="btnOemRefresh" title="GET /api/oem_validation · 仅读取已打包的校验记录">↻ 刷新收据</button>
+        </header>
+        <div id="oemContent" class="hidden">
+          <section id="oemSimulations" aria-label="FluentControl -sim 原厂仿真收据"></section>
+          <section class="oem-section">
+            <h3>Fluent 780 原厂几何对齐</h3>
+            <div id="oemGeometry"></div>
+            <details id="oemDimensions">
+              <summary>逐项核对原厂与模型尺寸</summary>
+              <label class="oem-filter"><input type="checkbox" id="oemDiffOnly" checked> 只看有差异的项目</label>
+              <table class="oem-table" aria-label="几何对齐表">
+                <thead><tr><th>项目</th><th>原厂</th><th>模型</th><th>差值</th><th>对齐</th></tr></thead>
+                <tbody id="oemGeometryRows"></tbody>
+              </table>
+              <p class="oem-meta">差值为模型减原厂，长度单位为 mm。导轨长度与可用行程含义不同，吸头型号也不同。总成高度按首帧外形比较。</p>
+            </details>
+            <div id="oemVerification"></div>
+          </section>
+          <section class="oem-section">
+            <h3>InfoPad 原生快照</h3>
+            <div id="oemInfoPad"></div>
+            <p class="oem-meta">只计面板内的消息。弹窗和 ULF 日志另计，空面板不代表校验通过。</p>
+          </section>
+          <section class="oem-section">
+            <h3>fluent_tools 联调审计</h3>
+            <div id="oemTools"></div>
+          </section>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="assets/app.js"></script>
+</body>
+</html>

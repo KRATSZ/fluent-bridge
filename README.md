@@ -8,6 +8,21 @@
 | 星磐总控主机 | [synpan_run.py](tools/synpan_run.py) | 本机回环选岛、物料登记、冻结工艺下单、卡板恢复、原始 XML 校验 |
 | AI 操作员 | [AGENTS.md](AGENTS.md) · [PROMPT.md](PROMPT.md) · [Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md) | 分级、交接、核对证据。[故障排查](skills/biofoundry-fluent-synpan-loop/references/PITFALLS_AND_RECOVERY.md) · [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md) |
 
+## 数字孪生沙盒与原厂诊断工具链
+
+**D28 digital twin · offline, read-only.** 在仓库根目录用 Python 3.10+ 启动，无需安装依赖或连接设备。
+
+```sh
+python3 -m metabiofab_d28.sandbox.build_sandbox --from-sample --out-dir sandbox
+python3 -m metabiofab_d28.sandbox.serve --root . --port 8780
+```
+
+打开 [本机 D28 沙盒](http://127.0.0.1:8780/sandbox/index.html)。A 用自然语言预演，B 回放三组脱敏记录，C 查看原厂仿真和诊断。界面默认显示离线归档。
+
+四阶段由预演、整岛交接检查、原厂仿真到实证回放。历史几何校准 31/44 项一致，三组 BVH 碰撞计数均为 0。1080 为 `PASSED_WITH_WARNINGS`，780 启动失败，共享工作台保护拦截了后续运行。以上结果不代表真机放行。
+
+[English guide & 中文边界说明](docs/d28_digital_twin_sandbox.md) · ZEIA 解析、脚本检索、日志诊断、InfoPad 解析均可离线使用。
+
 ## 有序放权
 
 **L1 首跑或观察**　新台面、新方法、新液类每步先 dry-run，真机单步确认。清水闭环通过一次后可升 L2。没有实验授权只做预演。

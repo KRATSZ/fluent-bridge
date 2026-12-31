@@ -15,3 +15,18 @@ out/
 cycle-ledger.json
 report.json
 measurement.xml
+
+# Local caches and non-distributable vendor or recording files
+.DS_Store
+.pytest_cache/
+*.x3d
+*.config
+*.zeia
+*.xmth
+*.xscr
+*.xwsp
+*.dll
+*.ulf
+*.blend
+*.glb
+*.mp4

@@ -18,3 +18,11 @@ are distributed in this repository.
 
 The control kit uses only the Python standard library. No third-party Python packages are
 vendored or required by the bridge or the NL-to-worklist generator.
+
+## Three.js r170 and OrbitControls
+
+Copyright © 2010-2024 three.js authors. Distributed under the MIT License.
+
+- [Three.js r170](https://github.com/mrdoob/three.js/tree/r170) and [OrbitControls](https://github.com/mrdoob/three.js/blob/r170/examples/jsm/controls/OrbitControls.js)
+- The offline viewer uses local, minified ES modules in `sandbox/vendor/`. Unused exports were removed.
+- The full [MIT notice and permission terms](licenses/three-MIT.txt) are also embedded in `three.module.js` for standalone copies.
