@@ -1,5 +1,5 @@
 # Local environments and bytecode
-__pycache__/
+__*cache__/
 *.py[cod]
 .venv/
 venv/
@@ -17,7 +17,7 @@ report.json
 measurement.xml
 
 # Local caches and non-distributable vendor or recording files
-.DS_Store
+.DS_*
 .pytest_cache/
 *.x3d
 *.config
@@ -30,3 +30,14 @@ measurement.xml
 *.blend
 *.glb
 *.mp4
+*.xcmp
+*.blend[0-9]*
+*.mkv
+*.mov
+*.webm
+*.png
+*.jpg
+*.jpeg
+*.pem
+output/
+sandbox/preview/

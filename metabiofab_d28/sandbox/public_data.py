@@ -7,22 +7,41 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..evidence.common import assert_no_private_leaks, sanitize_obj
+from ..evidence.common import PRIVATE_FIELD, assert_no_private_leaks as _common_leaks, sanitize_obj
 
 SAMPLE_DATA_DIR = Path(__file__).resolve().parent / "sample_data"
 RUN_IDS = ("m2_water_real_run", "m3_r1_ink_real_run", "island_real_run")
 SAMPLES = ("deck_780_key_stations.json", "live_state.json", "oem_validation.json",
+           "run_island.json", "run_m2_m3_ink.json", "real_sync/index.json",
            *(f"real_sync/{name}.json" for name in RUN_IDS))
-_RAW = re.compile(r"(?i)<\?xml|<(?:X3D|Scene|Configuration)\b|\.(?:x3d|config|zeia|xmth|xscr|xwsp|dll|ulf|blend|glb|mp4)\b")
+_RAW = re.compile(r"(?i)<\?xml|<(?:X3D|Scene|Configuration)\b|\.(?:x3d|config|zeia|xcmp|xmth|xscr|xwsp|dll|ulf|blend|glb|mp4)\b")
 
 
 def compact(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def assert_no_private_leaks(text: str, source_label: str = "") -> list[str]:
+    hits = _common_leaks(text, source_label)
+    if _RAW.search(text):
+        hits.append(f"{source_label}:vendor_or_media")
+    return hits
+
+
 def checked_payload(payload: Any, label: str) -> Any:
-    text = compact(payload)
-    if _RAW.search(text) or assert_no_private_leaks(text, label) or sanitize_obj(payload) != payload:
+    def enforce_keys(obj):
+        if isinstance(obj, dict):
+            for key, item in obj.items():
+                if PRIVATE_FIELD.search(str(key)) and key not in ("instrument_serial", "serial_number", "usb_serial"):
+                    raise ValueError(f"Private field blocked in {label}")
+                enforce_keys(item)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                enforce_keys(item)
+
+    enforce_keys(payload)
+    payload = sanitize_obj(payload)
+    if assert_no_private_leaks(compact(payload), label):
         raise ValueError(f"Private data blocked in {label}")
     return payload
 
@@ -30,7 +49,9 @@ def checked_payload(payload: Any, label: str) -> Any:
 def read_public(path: Path) -> dict:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
         raise ValueError("Unavailable public sample")
-    obj = checked_payload(json.loads(path.read_text(encoding="utf-8")), path.name)
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if checked_payload(obj, path.name) != obj:
+        raise ValueError("Public samples must already be de-identified")
     if not isinstance(obj, dict):
         raise ValueError("Expected a JSON object")
     return obj

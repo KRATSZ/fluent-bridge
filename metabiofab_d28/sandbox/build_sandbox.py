@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .. import MODEL_STANDARD
 from ..evidence.build_evidence_manifest import build_manifest
+from .chassis import FLUENT_FAMILY
 from .nl_storyboard import build_all_presets
 from .oem_validation import read_oem_validation
 from .public_data import RUN_IDS, SAMPLE_DATA_DIR, SAMPLES, read_public, write_public_json
@@ -16,7 +17,7 @@ WEB_FILES = (
     "index.html", "assets/app.js", "assets/island_3d.js", "assets/nl_storyboard.js",
     "assets/sandbox.js", "assets/sandbox.css", "vendor/three.module.js", "vendor/OrbitControls.js",
 )
-DATA_FILES = ("manifest.json", "presets.json", "real_sync/index.json", *SAMPLES)
+DATA_FILES = ("manifest.json", "presets.json", *SAMPLES)
 
 
 def build_sandbox_data(repo_root: Path | None = None, out_dir: Path | None = None,
@@ -36,9 +37,9 @@ def build_sandbox_data(repo_root: Path | None = None, out_dir: Path | None = Non
         run = payloads[f"real_sync/{name}.json"]
         runs.append({"file": f"{name}.json",
                      **{k: run[k] for k in ("id", "title_en", "title_zh", "date", "summary")}})
-    payloads["real_sync/index.json"] = {
-        "schema": "D28.RealRunBundleIndex.v1", "bundle_count": len(runs), "runs": runs,
-    }
+    index = payloads["real_sync/index.json"]
+    if index["bundle_count"] != len(runs) or index["raw_archive_available"] is not False or index["runs"] != runs:
+        raise ValueError("Replay index differs from the de-identified runs")
     payloads["presets.json"] = build_all_presets()
     manifest = payloads["manifest.json"] = {
         "schema": "metabiofab.d28.sandbox_manifest.v1", "model_standard": MODEL_STANDARD,
@@ -46,7 +47,8 @@ def build_sandbox_data(repo_root: Path | None = None, out_dir: Path | None = Non
         "has_local_three_vendor": True, "renderer": "procedural",
         "live_state_file": "data/live_state.json", "oem_validation_file": "data/oem_validation.json",
         "real_sync_index": "data/real_sync/index.json", "preset_count": len(payloads["presets.json"]),
-        "oem_default_model": "780",
+        "fluent_family": FLUENT_FAMILY, "oem_default_model": "780", "oem_default_track": "780_copy3",
+        "oem_trajectory_tracks": [t["track_id"] for t in payloads["oem_validation.json"]["oem_sim_trajectories"]],
         "oem_trajectory_models": [t["instrument_model"] for t in payloads["oem_validation.json"]["oem_sim_trajectories"]],
         "deck_780_key_stations": payloads["deck_780_key_stations.json"],
         "evidence": evidence,

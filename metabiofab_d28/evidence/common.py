@@ -15,12 +15,43 @@ EVIDENCE_LEVELS = {
     "L3": "Interpolated motion",
 }
 
+FLUENT_ALIAS = "FLUENT-780-D28"
+READER_ALIAS = "READER-200PRO-D28"
+USB_ALIAS = "<USB_SERIAL_REDACTED>"
+_DEVICE_ALIAS = (r"(?:FLUENT-780-D28|READER-200PRO-D28|D28-EQUIPMENT-[0-9]{2}|CAMERA-(?:FLUENT|ARM-RAIL)-D28"
+                 r"|<DEVICE_REDACTED>|<USB_SERIAL_REDACTED>)")
+_SERIAL_FIELD = re.compile(
+    rf'(?i)"(?:(?:instrument|reader|equipment|camera)[_ -]?serial(?:[_ -]?number)?|serial(?:[_ -]?(?:number|no))?|usb[_ -]?serial|'
+    rf'device[_ -]?(?:id|serial(?:[_ -]?number)?)|equipment[_ -]?id|machine[_ -]?(?:id|number)|camera(?:[_ -]?id)?|sn)"\s*:\s*'
+    rf'(?!\s*(?:"{_DEVICE_ALIAS}"|null))(?:"[^"]*"|\d+)'
+)
+_USB = re.compile(r"(?i)\bUSB\s*:\s*(?:[\w.-]+\s*,\s*){0,3}[a-z0-9._-]+")
+_MAC = re.compile(r"(?i)(?<![a-z0-9])(?:(?:[a-f\d]{2}[:-]){5}[a-f\d]{2}|(?=\d*[a-f])[a-f\d]{12})(?![a-z0-9])")
+_FLUENT_LABEL = re.compile(r"(?i)\bFluent[ \t]+(?!1080(?!\d))\d{4,}(?!\d)")
+_SERIAL_TEXT = re.compile(
+    r"(?i)(?<![a-z0-9])(?:S/?N[_:#= -]+|(?:USB[ _-]+|instrument[ _-]+|device[ _-]+)?"
+    r"serial(?:[ _-]?(?:number|no\.?))?\s*[:=#-]\s*|(?:设备编号|设备号|机号|序列号)\s*[:：#]?\s*)"
+    r"[a-z0-9][a-z0-9._-]{2,}|(?<!\d)\d{4,}\s*(?:号机|机号|机\b)|"
+    r"\breader\s+\d{4,}\b|"
+    r"(?<![a-z0-9])(?:fluent|reader|device|machine|equipment)\s*[_:#-]\s*\d{4,}(?!\d)|"
+    r"\b(?:serial[ _-]?(?:number|no\.?)|USB[ _-]?serial)\s+[a-z0-9._-]{3,}"
+)
+# Exclude numeric timestamps, frame-rate fractions and hex digest substrings.
+_LONG_ID = re.compile(r"(?<![a-zA-Z0-9.])\d{9,}(?![a-zA-Z0-9]|\.\d|/\d)")
+
 # One set of patterns for detection and redaction. Never echo a match.
 FORBIDDEN_LEAK_PATTERNS = (
+    ("device_serial_field", _SERIAL_FIELD),
+    ("usb_serial", _USB),
+    ("hardware_address", _MAC),
+    ("fluent_unit_label", _FLUENT_LABEL),
+    ("device_serial", _SERIAL_TEXT),
+    ("numeric_device_id", _LONG_ID),
+    ("archive_identifier", re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])")),
     ("network", re.compile(r"\b(?:10[.]\d{1,3}|192[.]168|172[.](?:1[6-9]|2\d|3[01]))(?:[.]\d{1,3}){2}\b")),
     ("path", re.compile(r"""(?i)(?:[a-z]:[\\/]+|[\\/](?:users|home|volumes|private|root|\.ssh)[\\/]|\\\\[^\\\s]+\\)[^\s"'<>]*""")),
-    ("machine", re.compile(r"(?i)\b(?:desktop|laptop|workstation|dell|sim-pc|d\d{2})-[a-z][a-z0-9-]*\b")),
-    ("remote_id", re.compile(r"(?<![\d.])\d{9}(?!\d)")),
+    ("machine", re.compile(r"(?i)\b(?:desktop|laptop|workstation|sim-pc|d\d{2}(?!-(?:equipment|plate)\b))-[a-z0-9][a-z0-9-]*\b")),
+    ("local_endpoint", re.compile(r"\b127[.]0[.]0[.]1:\d{2,5}\b")),
     ("identity", re.compile(r"(?i)\b(?:host(?:name)?|user(?:name)?|operator|login|account)\s*[:=]\s*\S+")),
     ("email", re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")),
     ("credential", re.compile(
@@ -30,27 +61,54 @@ FORBIDDEN_LEAK_PATTERNS = (
 )
 
 PRIVATE_FIELD = re.compile(
-    r"(?i)(?:^|[_-])(?:user(?:name|_?id)?|operator|login|host(?:name)?|machine|ip|serial(?:_number)?|"
+    r"(?i)(?:^|[_-])(?:user(?:name|_?id)?|operator|login|host(?:name)?|machine|ip|serial|"
     r"credential|password|passwd|pwd|secret|passphrase|token|(?:api|ssh|private)[_-]?key|todesk)(?:$|[_-])"
-    r"|userId$|^(?:raw_)?(?:zeia|config|x3d)$"
+    r"|(?:create|update|adscription)?userId$|^(?:order|task|workcell|occupationtask|material|position|skippedstep)[_-]?id$"
+    r"|^(?:interactive_user|username_ui|artifact_sha256|session_bridge|active_sim_config|template_file|"
+    r"(?:remote_)?worklist_path|raw_snapshots|raw_log_sha256|workspace_guid|migrated_xml_sha256|remote_reachability)$"
+    r"|^(?:raw_)?(?:zeia|config|x3d)$"
 )
 
 
+def redact_fluent_unit_labels(text: str) -> str:
+    """Replace only instrument display labels, leaving JavaScript syntax and numeric data intact."""
+    return _FLUENT_LABEL.sub(FLUENT_ALIAS, text)
+
+
 def sanitize_text(text: str) -> str:
+    text = redact_fluent_unit_labels(_USB.sub(USB_ALIAS, text))
     for label, pattern in FORBIDDEN_LEAK_PATTERNS:
-        text = pattern.sub(f"<{label.upper()}>", text)
+        if pattern is not _SERIAL_FIELD:
+            text = pattern.sub(f"<{label.upper()}>", text)
     return text
 
 
 def sanitize_obj(obj: Any) -> Any:
+    """Replace typed serials before inspecting free text. Never retain a mapping."""
     if isinstance(obj, str):
         return sanitize_text(obj)
     if isinstance(obj, (tuple, list)):
         return [sanitize_obj(item) for item in obj]
-    if isinstance(obj, dict):
-        return {sanitize_text(str(k)): sanitize_obj(v) for k, v in obj.items()
-                if not PRIVATE_FIELD.search(str(k))}
-    return obj
+    if not isinstance(obj, dict):
+        return obj
+    clean = {}
+    for key, value in obj.items():
+        name = re.sub(r"[ _-]", "", str(key)).lower()
+        if name in ("instrumentserial", "instrumentserialnumber"):
+            value = FLUENT_ALIAS
+        elif name in ("serialnumber", "serialno", "readerserial", "readerserialnumber"):
+            value = READER_ALIAS
+        elif name == "usbserial":
+            value = USB_ALIAS
+        elif (name in {"deviceid", "equipmentid", "machineid", "machinenumber", "sn", "camera", "cameraid"}
+              or re.fullmatch(r"(?:device|camera|equipment|usb)serial(?:number|no)?", name)):
+            value = "<DEVICE_REDACTED>"
+        elif PRIVATE_FIELD.search(str(key)):
+            continue
+        else:
+            value = sanitize_obj(value)
+        clean[sanitize_text(str(key))] = value
+    return clean
 
 
 def assert_no_private_leaks(text: str, source_label: str = "") -> list[str]:

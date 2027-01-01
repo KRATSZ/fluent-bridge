@@ -21,13 +21,13 @@ from metabiofab_d28.sandbox.serve import create_handler
 def request(handler, target, method="GET"):
     class Connection:
         def makefile(self, *args):
-            return io.BytesIO(f"{method} {target} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            return io.BytesIO(f"{method} {target} HTTP/1.0\r\nHost: sim-host.example\r\n\r\n".encode())
 
         def sendall(self, data):
             output.write(data)
 
     output = io.BytesIO()
-    handler(Connection(), ("127.0.0.1", 1234), None)
+    handler(Connection(), ("192.0.2.10", 1234), None)
     headers, body = output.getvalue().split(b"\r\n\r\n", 1)
     return int(headers.split()[1]), headers, body
 
@@ -81,14 +81,14 @@ class Samples(unittest.TestCase):
         data = read_oem_validation()
         self.assertEqual(data["geometry"]["summary_counts"]["exact_matches"], 38)
         self.assertEqual(len(data["geometry"]["comparisons"]), 44)
-        self.assertEqual([r["bvh_hits"] for r in data["verification"].values()], [0] * 3)
+        self.assertEqual([r["bvh_hits"] for r in data["verification"].values() if "scope" in r], [0] * 6)
         self.assertEqual(data["simulations"]["1080"]["status"], "PASSED_WITH_WARNINGS")
         current = data["simulations"]["780"]
         self.assertEqual(current["status"], "PASSED_WITH_WARNINGS")
         self.assertTrue(current["method_started"] and current["workspace_unchanged"])
         self.assertTrue(current["methods_unchanged"] and current["isolated"])
         self.assertFalse(current["database_unchanged"])
-        self.assertEqual(len(current["worktable"]["static_box_overlaps"]), 3)
+        self.assertEqual(len(current["worktable"]["static_box_overlaps"]), 1)
         self.assertEqual(data["fluent_tools"]["infopad_parser"]["780"]["capture_scope"], "method_post_run")
         log = data["fluent_tools"]["log_diagnostics"]["780"]
         self.assertEqual((log["errors"], log["warnings"], sum(log["warning_categories"].values())), (0, 118, 118))
@@ -102,22 +102,26 @@ class Samples(unittest.TestCase):
             self.assertRaises(ValueError, read_oem_validation, path)
 
     def test_native_water_and_mapped_tracks(self):
-        native, mapped = read_oem_validation()["oem_sim_trajectories"]
-        self.assertEqual(native["run_id"], "20261231T111536Z_D28_780_water8")
-        self.assertEqual((native["step_count"], native["plan_vertex_count"], native["completed_position_count"]),
-                         (41, 127, 225))
+        tracks = read_oem_validation()["oem_sim_trajectories"]
+        self.assertEqual([r["track_id"] for r in tracks], ["780_copy3", "480", "1080", "780"])
+        counts = [(39, 131, 215, 8, 800), (19, 68, 119, 4, 400), (8, 25, 39, 3, 45), (41, 127, 225, 8, 800)]
+        for track, expected in zip(tracks, counts):
+            self.assertEqual((track["step_count"], track["plan_vertex_count"], track["completed_position_count"],
+                              track["well_count"], track["dispensed_ul"]), expected)
+            self.assertEqual(track["aspirated_ul"], track["dispensed_ul"])
+            self.assertEqual(track["status"], "PASSED_WITH_WARNINGS")
+        native = tracks[-1]
+        self.assertEqual(native["run_id"], "sim-780-guv")
         self.assertEqual((len(native["initial_positions"]), native["paired_plan_count"]), (13, 39))
         self.assertEqual(native["max_first_report_delta_mm"], 243.62)
-        self.assertEqual((mapped["instrument_model"], mapped["step_count"]), ("1080", 8))
-        self.assertTrue(all(p["mapping"] == "station_xy_translation" for p in mapped["waypoints"]))
         water = [w for w in native["waypoints"] if w["action"] in ("Aspirate", "Dispense")]
         self.assertEqual(len(water), 16)
         self.assertEqual([w["well"] for w in water if w["action"] == "Dispense"], [c+"1" for c in "ABCDEFGH"])
         self.assertTrue(all(w["volume_ul"] == 100 and w["completion_delta_mm"] == 0 for w in water))
         self.assertEqual(native["waypoints"][23]["oem_xyz_mm"], [809.42, 377.98, 57])
         manifest = read_public(REPO_ROOT / "sandbox/data/manifest.json")
-        self.assertEqual(manifest["oem_default_model"], "780")
-        self.assertEqual(manifest["oem_trajectory_models"], ["780", "1080"])
+        self.assertEqual(manifest["oem_default_track"], "780_copy3")
+        self.assertEqual(manifest["oem_trajectory_models"], ["780", "480", "1080", "780"])
 
     def test_reject_inconsistent_sample(self):
         with tempfile.TemporaryDirectory() as tmp:

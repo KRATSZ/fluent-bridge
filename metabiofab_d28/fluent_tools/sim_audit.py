@@ -13,7 +13,7 @@ from typing import Any
 from .infopad_parser import parse_infopad
 from .log_diagnostics import WARNING_SEVERITIES, classify_log_entry, diagnose_run, parse_ulf_xml
 from .script_search import ScriptIndex
-from .sim_deck import check_deck
+from .sim_deck import X_LIMIT_MM, check_deck
 from .trajectory import TRAJECTORY_NAME, build_replay_with_labels, worklist_execution
 from .zeia_parser import parse_gwl
 
@@ -104,7 +104,7 @@ def recheck_780(directory: Path, previous: dict[str, Any]) -> dict[str, Any]:
     ui = directory / "infopad_snapshot.json"
     receipt = json.loads((directory / "oem_sim_receipt.json").read_bytes())
     if (receipt["run_id"] != directory.name or not receipt["ok"] or not receipt["method_started"]
-            or receipt["instrument_model"] != "Fluent 780" or receipt["instrument_x_range_mm"] != 1432.0
+            or receipt["instrument_model"] != "Fluent 780" or receipt["instrument_x_range_mm"] != X_LIMIT_MM
             or receipt["mode_enforced"] != "sim" or receipt["hardware_execution"] is not False
             or not receipt["ui_simulated_verified"]):
         raise ValueError("Not a completed Fluent 780 simulation.")

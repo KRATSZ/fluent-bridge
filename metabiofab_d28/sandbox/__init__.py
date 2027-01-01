@@ -1,4 +1,4 @@
-"""MetaBioFab D28 Unified 780 interactive web sandbox & NL storyboard compiler."""
+"""MetaBioFab Fluent 480 / 780 (D28) / 1080 interactive web sandbox & NL storyboard compiler."""
 
 from .nl_storyboard import (
     DEVICES,

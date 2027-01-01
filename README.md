@@ -8,24 +8,22 @@
 | 星磐总控主机 | [synpan_run.py](tools/synpan_run.py) | 本机回环选岛、物料登记、冻结工艺下单、卡板恢复、原始 XML 校验 |
 | AI 操作员 | [AGENTS.md](AGENTS.md) · [PROMPT.md](PROMPT.md) · [Skill](skills/biofoundry-fluent-synpan-loop/SKILL.md) | 分级、交接、核对证据。[故障排查](skills/biofoundry-fluent-synpan-loop/references/PITFALLS_AND_RECOVERY.md) · [提速指南](skills/biofoundry-fluent-synpan-loop/references/SPEEDUP_GUIDE.md) |
 
-## 数字孪生沙盒与原厂诊断工具链
+## 数字孪生沙盒与原厂诊断工具
 
-**D28 digital twin · offline, read-only.** 在仓库根目录用 Python 3.10+ 启动，无需安装依赖或连接设备。
+在仓库根目录启动只读沙盒。Python 3.10+ 即可，网页资源都在本地。
 
 ```sh
-python3 -m metabiofab_d28.sandbox.build_sandbox --from-sample --out-dir sandbox
-python3 -m metabiofab_d28.sandbox.serve --root . --port 8780
+python3 -m metabiofab_d28.sandbox.serve --root . --public-safe --port 8780
 ```
 
-打开 [本机 D28 沙盒](http://127.0.0.1:8780/sandbox/index.html)。模式 A 预演自然语言指令，模式 B 回放三组脱敏记录。
+打开 [D28 沙盒](http://127.0.0.1:8780/sandbox/index.html)。[Tecan 官方机型](https://www.tecan.com/fluent-automated-workstation)为 **480、780、1080**，无 580 型号。
 
-[模式 C](http://127.0.0.1:8780/sandbox/index.html?mode=oem) 默认播放 **Fluent 780 -sim 八孔清水工作单**（`20261231T111536Z_D28_780_water8`）。41 段规划、127 个路径点、225 条完成位置与三维机械臂和坐标表同步显示。可直接跳到 [首孔排液](http://127.0.0.1:8780/sandbox/index.html?mode=oem&t=38.997&pause=1)，也可切换到 [1080 仿真](http://127.0.0.1:8780/sandbox/index.html?mode=oem&track=1080)。
+- **模式 A** 用自然语言预演三机型的关节运动。**模式 B** 用脱敏记录回放 780 的三次实验。M3 收板约 9 秒和余量 39 支均为推算。
+- **模式 C** 默认显示 [780 Copy 3 首孔](http://127.0.0.1:8780/sandbox/index.html?mode=oem&track=780_copy3&t=39.043&pause=1)，也可切换 480、1080 和历史 780 GUV。四条轨迹均来自原厂 `-sim` 记录，均带警告通过。480、1080 的耗材位置为示意。
+- **0.305 mm** 是 Copy 3 的 144 个接近点相对本地台面参考的最大水平偏差。它不代表真机定位、Z 高度或实际移液精度。
+- Round 8 单机的源文件 SHA-256 以 `58ca6dd6` 开头。历史整岛与回放采用 `88eb61cc`，正式整岛尚未用 Round 8 重装。
 
-- 两次原厂仿真均为 `PASSED_WITH_WARNINGS`。780 在工作单时段内有 0 条错误、118 条警告。A1–H1 各 100 µL，吸液、排液指令各计 800 µL。体积未经实物测量。
-- 第七轮几何校准 **38/44** 项精确匹配，保留 6 项差异。单机及 GLB 回读、整岛 699 帧、历史回放三组 BVH 碰撞计数均为 0。780 原厂工作台另有 3 对静态包围盒重叠。
-- 浏览器仅读取归档，使用程序化模型。先前共享工作台启动失败的记录单列保留。独立仿真客户端默认禁止切换共享工作台。
-
-[English guide & 中文边界说明](docs/d28_digital_twin_sandbox.md) · ZEIA 解析、脚本检索、日志诊断、InfoPad 解析均可离线使用。
+[查看回放依据、完整哈希、离线工具及复验步骤](docs/d28_digital_twin_sandbox.md)。公开服务仅监听本机，无媒体、现场状态或控制入口。下文的设备操作权限与只读沙盒相互独立。
 
 ## 有序放权
 

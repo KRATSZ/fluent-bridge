@@ -20,6 +20,7 @@ export const DEVICES = {
 };
 
 export const STATIONS = {
+  waste_chute: { id: "waste_chute", label_zh: "废料口", label_en: "Waste chute" },
   "27/4": { id: "27/4", label_zh: "27/4 1000µL 吸头位", label_en: "27/4 1000µL Tip Rack" },
   "33/4": { id: "33/4", label_zh: "33/4 96孔透明底黑板位", label_en: "33/4 96-Well Assay Plate" },
   "33/5": { id: "33/5", label_zh: "33/5 12槽试剂槽", label_en: "33/5 12-Channel Trough" },
@@ -54,9 +55,9 @@ export const PRESET_SCENARIOS = [
       "Fluent 780 MCA96 在 33/4 执行 96通道整板移液，同时大族机械臂将待测板送入 Brooks XPeel 揭膜机揭膜，接着经 Hettich 离心机装板龙门离心，随后经转向台送入 Infinite 200 PRO 酶标仪进行 600nm 吸光度扫描。",
   },
   {
-    id: "preset_island_replay",
-    title_zh: "④ 真机空板读板路线预演",
-    title_en: "4. Empty-Plate Reader Transfer Previz",
+    id: "preset_Island_replay",
+    title_zh: "④ 整岛空板读板路线预演",
+    title_en: "4. Island Empty-Plate Reader Transfer Previz",
     prompt:
       "大族机械臂从 3-1 取空板送至转向台转向，然后装入 Infinite 200 PRO 酶标仪测量 OD600，读板结束后出板经转向台回程放回 4-1。",
   },
@@ -91,16 +92,24 @@ function extractStations(text) {
   return checks.filter(([, kws]) => hasAny(text, kws)).map(([id]) => id);
 }
 
-export function compileNLStoryboard(prompt, presetId = null) {
+export function compileNLStoryboard(prompt, presetId = null, instrumentModel = "780") {
+  const model = String(instrumentModel);
+  if (!["480", "780", "1080"].includes(model)) throw new Error("Tecan Fluent 全系 480 / 780 / 1080，无 580 型号");
+  const island = model === "780", warnings = [];
   let cleanPrompt = String(prompt || "").trim();
-  if (!cleanPrompt) cleanPrompt = PRESET_SCENARIOS[0].prompt;
+  if (!cleanPrompt) {
+    if (island) {
+      warnings.push("描述为空。以下是 D28 默认示例，请输入实验描述或选择预设。");
+      cleanPrompt = PRESET_SCENARIOS[0].prompt;
+    } else warnings.push("描述为空。请输入实验描述或选择预设。");
+  }
 
   const low = cleanPrompt.toLowerCase();
   const clauses = cleanPrompt.split(SPLIT_RE).map((c) => c.trim()).filter(Boolean);
   const isParallelHint = hasAny(cleanPrompt, ["同时", "并行", "simultaneously", "in parallel"]);
 
   let wantFca = hasAny(low, ["fca", "8通道", "八通道", "加液", "移液", "吸液", "吐液", "稀释", "gradient", "dilution", "pipette", "dispense", "aspirate", "蓝墨水", "ink", "清水", "water", "27/4", "33/5"]);
-  const wantMca = hasAny(low, ["mca96", "mca", "96通道", "整板移液", "96-channel", "stamp"]);
+  let wantMca = hasAny(low, ["mca96", "mca", "96通道", "整板移液", "96-channel", "stamp"]);
   let wantRga = hasAny(low, ["rga", "机内夹爪", "交接", "收回", "回收", "33/4", "return", "internal gripper"]);
   let wantArm = hasAny(low, ["机械臂", "大族", "中轨", "导轨", "第七轴", "hans", "robot", "arm", "rail", "搬运", "转运", "transfer", "transport", "4-1"]) || (hasAny(low, ["3-1"]) && !wantRga);
   let wantTurntable = hasAny(low, ["转向台", "转向", "turntable", "rotate", "90度"]);
@@ -111,7 +120,20 @@ export function compileNLStoryboard(prompt, presetId = null) {
   const wantGradient = hasAny(low, ["梯度", "稀释", "混匀", "gradient", "serial dilution", "mix"]);
   const wantReturn334 = hasAny(low, ["收回", "回收", "回到 33/4", "回 33/4", "return to 33/4", "back to 33/4"]);
 
-  if (!(wantFca || wantMca || wantRga || wantArm || wantTurntable || wantReader || wantCentrifuge || wantXpeel || wantRecovery)) {
+  if (!island) {
+    wantRga ||= hasAny(low, ["搬板", "搬运", "transfer", "move plate"]);
+    if (wantReader || wantTurntable || wantCentrifuge || wantXpeel || hasAny(low, ["大族", "hans", "整岛"]))
+      warnings.push("Fluent " + model + " 为独立工作站，已略过 D28 外部设备。");
+    if (wantMca && model === "480") {
+      warnings.push("Fluent 480 无 MCA96。可改用 FCA 或 RGA 预演。");
+      wantMca = false;
+      wantFca = hasAny(low, ["fca", "8通道", "8-channel"]);
+    }
+    if (!warnings.length && !(wantRga || wantMca || wantFca))
+      warnings.push("未识别到支持的动作。请尝试“FCA 加液”或“RGA 搬板”。");
+  }
+  if (island && !(wantFca || wantMca || wantRga || wantArm || wantTurntable || wantReader || wantCentrifuge || wantXpeel || wantRecovery)) {
+    warnings.push("未识别到具体动作。以下是 D28 默认示例。");
     wantFca = wantRga = wantArm = wantTurntable = wantReader = true;
   }
 
@@ -145,7 +167,29 @@ export function compileNLStoryboard(prompt, presetId = null) {
     if (opts.movePlate !== false) plateLoc = toSt;
   };
 
-  if (wantRecovery) {
+  if (!island) {
+    const plates = [...low.matchAll(/(?:板位|plate[_ ]?|孔板)\s*(\d+)/g)].map(m => "plate_" + m[1]);
+    if (plates.some(id => !previewStations(model).includes(id))) {
+      warnings.push("Fluent " + model + " 示例台面没有指定板位，请重新选择。");
+    } else {
+      const plate = plates.length && (!wantRga || plates.length > 1) ? plates[0] : "plate_1";
+      const arm = "fluent" + model + "_";
+      if (wantFca && (!wantMca || low.includes("fca"))) {
+        addStep(arm + "fca", "pick_tips", 3.5, "tips", "tips", "FCA 取吸头", "FCA picks tips", "on_deck", "fluent_deck");
+        addStep(arm + "fca", "aspirate_dispense", 6.5, "trough", plate, "FCA 向板位 " + plate.at(-1) + " 加液",
+          "FCA dispenses to " + plate, "dispensing_fca", "fluent_deck");
+        if (wantGradient) addStep(arm + "fca", "serial_dilution_mix", 6, plate, plate, "FCA 混匀", "FCA mixes", "gradient_mixed", "fluent_deck");
+        addStep(arm + "fca", "drop_tips", 2.5, plate, "waste", "FCA 退头", "FCA drops tips", "on_deck", "fluent_deck");
+      }
+      if (wantMca) addStep(arm + "mca96", "mca96_bulk_dispense", 7, "trough", plate,
+        "MCA96 整板移液至板位 " + plate.at(-1), "MCA96 dispenses to " + plate, "dispensing_mca96", "fluent_deck");
+      if (wantRga) {
+        const dest = plates.at(-1) || "plate_2";
+        addStep(arm + "rga", "rga_transfer", 5, plate, dest, "RGA 搬板 · 板位 " + plate.at(-1) + " → " + dest.at(-1),
+          "RGA transfers " + plate + " to " + dest, "on_deck", "fluent_deck");
+      }
+    }
+  } else if (wantRecovery) {
     addStep("reader_200pro", "fault_over_alert", 4.0, "reader", "reader", "酶标仪触发 OVER 饱和告警，暂停自动解析并锁定当前任务", "Infinite 200 PRO raises OVER saturation alert; workflow pauses safely", "reader_fault_hold", "arm_reader", { faultSim: true });
     addStep("hans_arm_rail", "safe_avoidance_park", 4.5, "reader", "reader", "大族 6 轴机械臂沿中轨退避至安全停泊位，解除碰撞干涉风险", "Hans 6-axis arm retracts along rail to safe avoidance park posture", "reader_fault_hold", "overview", { faultSim: true });
     addStep("reader_200pro", "eject_tray", 3.5, "reader", "reader", "确认安全后，酶标仪开放托盘出板", "After clearance check, Infinite 200 PRO extends tray to eject plate", "reader_tray_out", "arm_reader");
@@ -164,7 +208,7 @@ export function compileNLStoryboard(prompt, presetId = null) {
       if (wantGradient) {
         addStep("fluent780_fca", "serial_dilution_mix", 6.0, "33/4", "33/4", "FCA 8 通道在 33/4 执行跨列梯度稀释与吹打混匀", "FCA 8-channel arm performs cross-column serial dilution and mixing in 33/4", "gradient_mixed", "fluent_deck", { movePlate: false });
       }
-      addStep("fluent780_fca", "drop_tips", 2.5, "33/4", "27/4", "FCA 8 通道移至废头位退头并复位", "FCA 8-channel arm drops tips to waste chute and homes", "at_33_4", "fluent_deck", { movePlate: false });
+      addStep("fluent780_fca", "drop_tips", 2.5, "33/4", "waste_chute", "FCA 8 通道移至废头位退头并复位", "FCA 8-channel arm drops tips to waste chute and homes", "at_33_4", "fluent_deck", { movePlate: false });
     }
 
     const needIsland = wantArm || wantTurntable || wantReader || wantCentrifuge || wantXpeel;
@@ -211,10 +255,10 @@ export function compileNLStoryboard(prompt, presetId = null) {
   const devicesInvolved = [...new Set(steps.map((s) => s.device))];
   const stationsSet = new Set();
   for (const s of steps) {
-    if (STATIONS[s.from_station]) stationsSet.add(s.from_station);
-    if (STATIONS[s.to_station]) stationsSet.add(s.to_station);
+    if (!island || STATIONS[s.from_station]) stationsSet.add(s.from_station);
+    if (!island || STATIONS[s.to_station]) stationsSet.add(s.to_station);
   }
-  for (const st of extractStations(cleanPrompt)) stationsSet.add(st);
+  if (island) for (const st of extractStations(cleanPrompt)) stationsSet.add(st);
 
   const totalDuration = Math.round(Math.max(0, ...steps.map((s) => s.t_end_sec)) * 100) / 100;
 
@@ -222,7 +266,9 @@ export function compileNLStoryboard(prompt, presetId = null) {
     schema: STORYBOARD_SCHEMA,
     non_operational: true,
     evidence_level: "visual_illustration",
-    model_standard: MODEL_STANDARD,
+    instrument_model: model,
+    model_standard: island ? MODEL_STANDARD : "Tecan Fluent " + model,
+    warnings,
     safety_notice_zh: SAFETY_NOTICE_ZH,
     safety_notice_en: SAFETY_NOTICE_EN,
     preset_id: presetId,
@@ -237,12 +283,27 @@ export function compileNLStoryboard(prompt, presetId = null) {
   return doc;
 }
 
+function previewStations(model) {
+  return ["tips", "trough", "waste", "plate_1", "plate_2", ...(model === "1080" ? ["plate_3", "plate_4"] : [])];
+}
+
 export function validateStoryboard(doc) {
   if (!doc || typeof doc !== "object") throw new Error("Invalid storyboard object");
   if (doc.schema !== STORYBOARD_SCHEMA) throw new Error("Invalid schema");
   if (doc.non_operational !== true) throw new Error("non_operational must be true");
   if (doc.evidence_level !== "visual_illustration") throw new Error("evidence_level must be visual_illustration");
-  if (doc.model_standard !== MODEL_STANDARD) throw new Error("model_standard mismatch");
+  const model = doc.instrument_model ?? "780", island = model === "780";
+  if (!["480", "780", "1080"].includes(model) || doc.model_standard !== (island ? MODEL_STANDARD : "Tecan Fluent " + model))
+    throw new Error("model_standard mismatch");
+  if (!island && doc.warnings?.length && doc.steps?.length === 0 && doc.devices_involved.length === 0 &&
+      doc.stations_involved.length === 0 && doc.total_duration_sec === 0) return true;
   if (!Array.isArray(doc.steps) || doc.steps.length === 0) throw new Error("steps must be non-empty");
+  const allowed = island ? Object.keys(DEVICES) :
+    (model === "480" ? ["fca", "rga"] : ["fca", "mca96", "rga"]).map(a => "fluent" + model + "_" + a);
+  const stations = island ? Object.keys(STATIONS) : previewStations(model);
+  if (!doc.devices_involved.every(d => allowed.includes(d)) || !doc.stations_involved.every(st => stations.includes(st)) ||
+      doc.steps.some(s => !doc.devices_involved.includes(s.device) || !doc.stations_involved.includes(s.from_station) ||
+        !doc.stations_involved.includes(s.to_station) || s.non_operational !== true || s.evidence_level !== "visual_illustration"))
+    throw new Error("Invalid preview for Fluent " + model);
   return true;
 }

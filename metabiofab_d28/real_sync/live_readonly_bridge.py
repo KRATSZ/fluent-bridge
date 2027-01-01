@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from ..evidence.build_evidence_manifest import check_replay_evidence
 from ..sandbox.oem_validation import read_oem_validation
 from ..sandbox.public_data import RUN_IDS, SAMPLE_DATA_DIR, compact, public_live_state, read_public
 
@@ -45,6 +46,10 @@ class ReadOnlyHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; "
+                         "connect-src 'self'; img-src 'self' data:; media-src 'none'; "
+                         "frame-ancestors 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; "
+                         "script-src 'self' 'sha256-Zz2qq18b69STvcm9dA6eD1lBCUa3PXASCxiszlAGeMY='")
         if status == 405:
             self.send_header("Allow", "GET, HEAD")
         self.end_headers()
@@ -81,7 +86,11 @@ def create_readonly_handler(*, bundles_dir: Path = DEFAULT_DATA / "real_sync",
               "/api/runs": read_public(bundles_dir / "index.json"),
               "/api/oem_validation": read_oem_validation(base / "oem_validation.json")}
     for run in RUN_IDS:
-        routes["/api/runs/" + run] = read_public(bundles_dir / f"{run}.json")
+        record = read_public(bundles_dir / f"{run}.json")
+        if record["id"] != run:
+            raise ValueError("Mismatched replay")
+        check_replay_evidence(record)
+        routes["/api/runs/" + run] = record
     for alias, run in ALIASES.items():
         routes["/api/runs/" + alias] = routes["/api/runs/" + run]
     resources = {path: compact(data).encode() for path, data in routes.items()}

@@ -11,6 +11,12 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "build_trajectory": (".trajectory", "build_trajectory"),
+    "fca_tip_xyz": (".trajectory", "fca_tip_xyz"),
+    "export_verified_trajectory": (".trajectory", "export_verified_trajectory"),
+    "export_verified_780": (".trajectory", "export_verified_780"),
+    "compare_copy3": (".alignment", "compare_copy3"),
+    "check_deck": (".sim_deck", "check_deck"),
     "INFOPAD_UIA_PS1": (".infopad_parser", "INFOPAD_UIA_PS1"),
     "InfoPadItem": (".infopad_parser", "InfoPadItem"),
     "InfoPadReport": (".infopad_parser", "InfoPadReport"),

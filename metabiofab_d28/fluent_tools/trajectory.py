@@ -11,9 +11,12 @@ import re
 from typing import Any
 
 from .log_diagnostics import KV_COORD_RE, PATH_ARM_RE, TRY_PATH_TIME_RE, diagnose_run, parse_ulf_xml
-from .sim_deck import X_LIMIT_MM, water_worklist
+from . import copy3
+from .sim_deck import water_worklist
 
 TRAJECTORY_NAME = "oem_780_sim_3d_trajectory.json"
+TRAJECTORY_FILES = {None: TRAJECTORY_NAME, 780: "oem_780_copy3_sim_3d_trajectory.json",
+                    480: "oem_480_sim_3d_trajectory.json", 1080: "oem_1080_sim_3d_trajectory.json"}
 
 
 _COMMAND = re.compile(r"Execution parameters for '(Get Tips|Drop Tips|Aspirate|Dispense)' at line (\d+):")
@@ -35,6 +38,21 @@ def _position(text: str) -> dict[str, Any]:
         raise ValueError("Incomplete OEM position. Missing axes cannot be inferred.")
     return {"xyz_mm": [axes["X"], axes["Y"], z], "spacing_mm": axes.get("Y1", axes.get("S")),
             "z_channels_mm": {k: v for k, v in axes.items() if k.startswith("Z")}}
+
+
+def fca_tip_xyz(point: dict, channel: int) -> list[float]:
+    """Convert the rear FCA axis reference into a physical channel position.
+
+    Use Y1 from each Try-Path waypoint, S from each completion and the
+    corresponding Z axis. Do not use any station or nominal pitch here.
+    """
+    index = channel - 1
+    pitch = point["spacing_mm"]
+    z_key = f"Z{index}"
+    if not 0 <= index < 8 or not pitch or pitch <= 0 or z_key not in point["z_channels_mm"]:
+        raise ValueError("Missing native FCA channel geometry.")
+    x, y, _ = point["xyz_mm"]
+    return [x, round(y - index * pitch, 6), point["z_channels_mm"][z_key]]
 
 
 def build_trajectory(trace: Path, *, run_id: str, model: str, x_range_mm: float) -> dict[str, Any]:
@@ -114,18 +132,28 @@ def build_trajectory(trace: Path, *, run_id: str, model: str, x_range_mm: float)
     }
 
 
-def build_replay_with_labels(trace: Path, gwl: Path) -> dict[str, Any]:
+def build_replay_with_labels(trace: Path, gwl: Path, *, water_model: int | None = None) -> dict[str, Any]:
     """Label OEM transfer coordinates only after matching every dose in order."""
     audit = trace.parent / "audit_trail_delta.csv"
     worklist = gwl.read_bytes()
     digest = sha256(worklist).hexdigest()
-    replay = build_trajectory(trace, run_id=trace.parent.name, model="Fluent 780", x_range_mm=X_LIMIT_MM)
+    model = water_model or 780
+    replay = build_trajectory(trace, run_id=trace.parent.name, model=f"Fluent {model}", x_range_mm=copy3.RANGES[model])
     counts = replay["counts"]
-    expected = water_worklist(worklist)
+    # The preserved 1080 simulation used the original GUV labware. Confirm
+    # the model from the same run's native UI before applying that layout.
+    if water_model == 1080:
+        receipt = json.loads((trace.parent / "oem_sim_receipt.json").read_bytes())
+        if (not receipt["ok"] or receipt["mode_enforced"] != "sim" or not receipt["is_simulated_ui"]
+                or receipt["instrument_mode_ui"] != f"Instrument Mode: Simulated ({copy3.FLUENT_FAMILY_SPECS['1080']['config'][:-7]})"
+                or receipt["worklist"]["used_sha256"] != digest or receipt["run_id"] != trace.parent.name):
+            raise ValueError("Unverified 1080 simulation or worklist.")
+    expected = water_worklist(worklist, model=None if water_model == 1080 else water_model)
     actual = [s for s in replay["steps"] if s["action"] in ("aspirate", "dispense")]
     if len(actual) != len(expected):
         raise ValueError("Liquid action count mismatch.")
     entries = parse_ulf_xml(trace)
+    channel = copy3.CHANNEL.get(water_model, 1)
     zero = min(datetime.fromisoformat(x["timestamp"]) for k in ("steps", "motion_plans", "completed_positions")
                for x in replay[k])
     for cmd, step in zip(expected, actual):
@@ -133,7 +161,7 @@ def build_replay_with_labels(trace: Path, gwl: Path) -> dict[str, Any]:
             raise ValueError("GWL and ULF liquid steps disagree.")
         raw = entries[step["ulf_record"] - 1].message.splitlines()
         if ("Labware: " + cmd["labware"] not in raw or "Liquid class: Water Free Single" not in raw
-                or step["channels_ul"] != {"0": cmd["volume_ul"]} or step["arm"] != "FCA 1"):
+                or step["channels_ul"] != {str(channel - 1): cmd["volume_ul"]} or step["arm"] != "FCA 1"):
             raise ValueError("ULF labware, channel or liquid class mismatch.")
         # Restrict the low-level motion event to this command's interval.
         # Initial instrument preparation has its own unrelated fluid motions.
@@ -143,10 +171,10 @@ def build_replay_with_labels(trace: Path, gwl: Path) -> dict[str, Any]:
         for index in range(step["ulf_record"], stop):
             e = entries[index]
             event = _MICRO.search(e.message) if e.channel.endswith("/Pipetting/FCA") else None
-            if event and event[1] == "1" and event[2].lower() == step["action"]:
+            if event and int(event[1]) == channel and event[2].lower() == step["action"]:
                 elapsed = (datetime.fromisoformat(e.timestamp) - zero).total_seconds()
                 events.append({"timestamp": e.timestamp, "t_ms": round(elapsed * 1000, 3),
-                               "ulf_record": index + 1, "channel": 1,
+                               "ulf_record": index + 1, "channel": channel,
                                "signed_command_ul": float(event[3])})
         if len(events) != 1:
             raise ValueError("Expected one FCA liquid microscript event per water transfer command.")
@@ -154,6 +182,18 @@ def build_replay_with_labels(trace: Path, gwl: Path) -> dict[str, Any]:
         step["labware"] = cmd["labware"]
         step["well_label"] = (chr(65 + (cmd["well"] - 1) % 8) + str((cmd["well"] - 1) // 8 + 1)
                               if cmd["action"] == "dispense" else "1")
+    if water_model:
+        replay["active_channel"] = channel
+        replay["active_tip_coordinates"] = "X, Y - (channel - 1) * (Y1 or S), Z[channel - 1]. Raw xyz_mm retained."
+        for step in replay["steps"]:
+            if step["action"] in ("get_tips", "drop_tips"):
+                raw = entries[step["target_record"] - 1].message.splitlines()
+                if f"ModifiedSelectedTipIndexes: {channel - 1}" not in raw:
+                    raise ValueError("Inconsistent DiTi channel.")
+        for point in replay["motion_plans"] + replay["completed_positions"]:
+            if point["arm"] == "FCA 1" and point["step"]:
+                for p in [point, *point.get("waypoints", [])]:
+                    p["active_tip_xyz_mm"] = fca_tip_xyz(p, channel)
     counts.update(aspirations=len(actual)//2, dispenses=len(actual)//2,
                   dispensed_ul=sum(s["volume_ul"] for s in actual if s["action"] == "dispense"))
     replay.update(source_gwl_sha256=digest, source_audit_sha256=sha256(audit.read_bytes()).hexdigest(),
@@ -177,19 +217,20 @@ def worklist_execution(trace: Path, script: str, start: str, end: str) -> list[d
     return events
 
 
-def export_verified_780(receipt: dict[str, Any], directory: Path) -> None:
+def export_verified_trajectory(receipt: dict[str, Any], directory: Path, *, water_model: int | None = None) -> None:
     """Cross-check the replay against the actual GWL, AuditTrail and raw ULF.
 
     Refuse a replay with missing positions or volume, mismatched wells, a
     startup-only trace or an unverified rollback. Never backfill from a deck.
     """
-    if (receipt["instrument_model"] != "Fluent 780" or receipt["instrument_x_range_mm"] != X_LIMIT_MM
+    model = water_model or 780
+    if (receipt["instrument_model"] != f"Fluent {model}" or receipt["instrument_x_range_mm"] != copy3.RANGES[model]
             or receipt["run_id"] != directory.name or receipt["mode_enforced"] != "sim"
             or receipt["hardware_execution"] is not False or not receipt["ui_simulated_verified"]
             or not receipt["method_started"] or not receipt["workspace_unchanged"]
             or not receipt["system_config_restored_sha256_match"] or not receipt["deck_check"]["ok"]
             or not receipt["worklist"]["audit_archive"]["matches_local"]):
-        raise ValueError("Missing 780 simulation or rollback evidence.")
+        raise ValueError("Missing OEM simulation or rollback evidence.")
     trace = directory / "oem_tracelog_delta.ulf.xml"
     audit = directory / "audit_trail_delta.csv"
     worklist = (directory / "worklist_used.gwl").read_bytes()
@@ -197,7 +238,7 @@ def export_verified_780(receipt: dict[str, Any], directory: Path) -> None:
     if digest != receipt["worklist"]["used_sha256"] or digest != receipt["worklist"]["audit_archive"]["input_sha256"]:
         raise ValueError("Worklist digest mismatch.")
     diag = diagnose_run(ulf_path=trace, audit_path=audit)
-    replay = build_replay_with_labels(trace, directory / "worklist_used.gwl")
+    replay = build_replay_with_labels(trace, directory / "worklist_used.gwl", water_model=water_model)
     counts = replay["counts"]
     summary = diag.audit_summary
     if (summary["run_count"] != 1 or len(summary["worklists_loaded"]) != 1
@@ -210,7 +251,7 @@ def export_verified_780(receipt: dict[str, Any], directory: Path) -> None:
             or counts["completed_positions"] != diag.completed_positions_count
             or counts["waypoints"] != sum(plan.waypoints_count for plan in diag.motion_plans)
             or any(not step["xyz_mm"] for step in replay["steps"])):
-        raise ValueError("Unconfirmed or incomplete 780 trajectory.")
+        raise ValueError("Unconfirmed or incomplete OEM trajectory.")
     for key in ("warning", "error"):
         categories = getattr(diag, key + "_categories")
         receipt["tracelog"][key + "_categories"] = {k: v.count for k, v in categories.items()}
@@ -221,15 +262,36 @@ def export_verified_780(receipt: dict[str, Any], directory: Path) -> None:
     receipt["tracelog"]["worklist_statements"] = worklist_execution(
         trace, receipt["carrier"]["script_name"], summary["runs"][0]["start_time"], summary["runs"][0]["end_time"]
     )
-    dest = directory / TRAJECTORY_NAME
+    if water_model:
+        ids = [int(e.msg_id) for e in parse_ulf_xml(trace)]
+        actions = ["get_tips", "aspirate", "dispense", "drop_tips"] * counts["aspirations"]
+        if (ids != list(range(ids[0], ids[0] + len(ids))) or len(ids) != receipt["tracelog"]["total_parsed_entries"]
+                or not receipt["infopad"]["infopad_found"] or not receipt["screenshot"]["captured"]
+                or [s["action"] for s in replay["steps"]] != actions):
+            raise ValueError("Missing contiguous native evidence for the water run.")
+        receipt["tracelog"].update(first_msg_id=ids[0], last_msg_id=ids[-1], contiguous=True)
+    dest = directory / TRAJECTORY_FILES[water_model]
     dest.write_text(json.dumps(replay, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     receipt["trajectory"] = dict(counts, sha256=sha256(dest.read_bytes()).hexdigest(),
                                  liquid_steps_match_worklist=True)
-    receipt["artifacts"].update(trajectory_json=str(dest.resolve()),
-                                worklist_gwl=str((directory / "worklist_used.gwl").resolve()),
-                                deck_json=str((directory / "active_780_worktable.json").resolve()),
-                                deck_check_json=str((directory / "deck_check.json").resolve()))
+    receipt["artifacts"].update(trajectory_json=dest.name,
+                                worklist_gwl="worklist_used.gwl",
+                                deck_json=f"active_{model}_worktable.json",
+                                deck_check_json="deck_check.json")
+    if water_model == 780:
+        from .alignment import ALIGNMENT_NAME, compare_copy3
+        alignment = compare_copy3(directory, replay)
+        evidence = directory / ALIGNMENT_NAME
+        evidence.write_text(json.dumps(alignment, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        receipt["artifacts"]["alignment_json"] = evidence.name
+        receipt["alignment"] = {k: v for k, v in alignment.items() if k != "rows"}
+        if not alignment["sub_mm_xy"]:
+            raise ValueError("Copy 3 XY alignment exceeds submillimetre tolerance.")
     receipt["artifact_sha256"] = {
         p.name: sha256(p.read_bytes()).hexdigest() for p in sorted(directory.iterdir())
         if p.is_file() and p.name != "oem_sim_receipt.json" and not p.name.startswith(".")
     }
+
+
+# Backwards compatibility for existing simulation clients.
+export_verified_780 = export_verified_trajectory

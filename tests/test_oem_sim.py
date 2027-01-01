@@ -31,7 +31,7 @@ def inspect(data):
 
 
 class Simulator(unittest.TestCase):
-    def test_switch_needs_explicit_780(self):
+    def test_switch_needs_explicit_preset(self):
         cli = sim.build_arg_parser()
         for command in ("run-sim", "read-infopad"):
             args = [command, "--sim-config", sim.CONFIG_780]
@@ -48,45 +48,82 @@ class Simulator(unittest.TestCase):
 
     def test_default_denial_and_unknown_workspace_inventory(self):
         client = sim.FluentOemSimClient()
-        for present in (1, None, True, -1, 2, "1", 0):
+        for count in (1, None, True, -1, 2, "1", 0):
             for allow in (False, True):
-                meta = {"orig_b64": "YQ==", "orig_sha256": sim.sha256_bytes(b"a"),
-                        "preset_sha256": sim.sha256_bytes(b"780"), "workspaces_present": present}
-                with patch.object(client, "run_ps_json", return_value=meta):
-                    if type(present) is int and (present == 0 or (present == 1 and allow)):
-                        checked = client._config_backup(sim.CONFIG_780, allow_shared_workspace_switch=allow)
-                        self.assertEqual(checked["backup"], b"a")
-                    else:
-                        self.assertRaises(sim.SimulationOnlyGuardError, client._config_backup,
-                                          sim.CONFIG_780, allow_shared_workspace_switch=allow)
+                before = dict(snapshot(), workspaces_present=count)
+                with patch.object(client, "_request", side_effect=[before, {}]) as request:
+                    with self.assertRaises(sim.SimulationOnlyGuardError):
+                        client.execute("read-infopad", mode="sim", preset=sim.CONFIG_780,
+                                       allow_shared_workspace_switch=allow)
+                    permits_backup = type(count) is int and (count == 0 or (count == 1 and allow))
+                    operations = [call.args[0] for call in request.call_args_list]
+                    self.assertEqual(operations, ["probe", "backup"] if permits_backup else ["probe"])
 
-    def test_shared_copy_and_recovery_order(self):
-        client = sim.FluentOemSimClient()
-        state = dict(allow_shared_workspace_switch=True, requested_preset=sim.CONFIG_780, original_pid=1,
-                     orig_system_config_sha256="a"*64, target_preset_sha256="b"*64)
-        keys = ("BASE_WORKSPACE", "WORKSPACE", "METHOD", "SCRIPT", "VOLATILE", "CONFIG")
-        env = {f"FLUENT_SIM_{key}_ID": f"00000000-0000-4000-8000-{i:012d}" for i, key in enumerate(keys)}
-        owner = "OEMFluentConfig_" + "0"*32
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertRaises(sim.SimulationOnlyGuardError, client._switch_owner_ps, owner, state, 360, 900)
-        with patch.dict(os.environ, dict(env, FLUENT_SIM_MACHINE="SIM-EXAMPLE"), clear=True):
-            script = client._switch_owner_ps(owner, state, 360, 900)
-        body = script.split("$result = [ordered]@{restored_sha256=")[1]
-        ordered = ("Stop-FluentSim $initialPid", "Save-OemSnapshot", "Mount-SimCopies", "Open-DemoSelector",
-                   "Invoke-DemoSwitch", "Publish-Result $ready", "$result.phase = 'reverse'", "Restore-OemCatalogs",
-                   "$result.restarted_pid = Start-FluentSim", "$result.postflight = Test-OemCatalogs")
-        sequence = [body.index(word) for word in ordered]
-        self.assertEqual(sequence, sorted(sequence))
-        for value in (*env.values(), "SIM-EXAMPLE", "ArgumentList '-sim'", "Simulated", "working_files_exact"):
-            self.assertIn(value, script)
-        self.assertNotIn("Stop-Process", script)
-        self.assertNotIn("Stop-Service", script)
+    def test_isolated_switch_restore_even_on_bad_run(self):
+        for target in (sim.CONFIG_480, sim.CONFIG_780):
+            for fault in (None, "dialog", "wrong-restore", "real", "bad-audit", "changed-pid"):
+                initial = dict(snapshot(), workspaces_present=1)
+                active = dict(snapshot(), active_sha256="b"*64, preset_sha256="b"*64, isolated_copy=True,
+                              active_preset=target, status_bar={"mode_ui": "EDIT", "instrument_mode_ui":
+                                                              f"Simulated ({target[:-7]})"})
+                manifest = {k: dict(files=n, sha256=k[0]*64 if k == "database" else "c"*64)
+                            for k, n in (("database", 12), ("methods", 4), ("workspaces", 6))}
+
+                def adapter(op, **args):
+                    if op == "probe":
+                        return initial
+                    if op == "backup":
+                        self.assertTrue(args["allow_shared_workspace_switch"])
+                        return dict(manifest, path="backup/" + args["owner"], verified=True, retained=True,
+                                    worklist_sha256="f"*64, target_sha256="b"*64, system_config_sha256="a"*64,
+                                    database_backup_sha256=manifest["database"]["sha256"])
+                    if op == "switch-copy":
+                        return dict(active, dialog_titles=["Error"] if fault == "dialog" else [])
+                    if op == "restore":
+                        return dict(manifest, worklist_sha256=("d" if fault == "wrong-restore" else "f")*64)
+                    self.assertEqual(op, "run-sim")
+                    self.assertEqual((args["expected_pid"], args["expected_sha256"]), (41, "b"*64))
+                    output = dict(active, audit_lines=["t;;Run;Demo;;;Running;",
+                                                       "t;;Run;Demo;;;Run finished successfully.;"])
+                    if fault == "real":
+                        output["status_bar"] = {"mode_ui": "EDIT", "instrument_mode_ui": "Real"}
+                    if fault == "bad-audit":
+                        output["audit_lines"].pop()
+                    if fault == "changed-pid":
+                        output["systemsw_pid"] = 42
+                    return output
+
+                client = sim.FluentOemSimClient()
+                with self.subTest(fault=fault, preset=target), patch.object(client, "_request", side_effect=adapter) as mock:
+                    def run():
+                        return client.execute("run-sim", mode="sim", preset=target, method="Demo",
+                                              allow_shared_workspace_switch=True)
+                    if fault is None:
+                        result = run()
+                        self.assertEqual(result["status"], "PASSED_WITH_WARNINGS")
+                        self.assertTrue(result["restore_verified"])
+                    else:
+                        self.assertRaises(sim.SimulationOnlyGuardError, run)
+                    self.assertEqual([c.args[0] for c in mock.call_args_list],
+                                     ["probe", "backup", "switch-copy"] + ([] if fault == "dialog" else ["run-sim"])
+                                     + ["restore", "probe"])
+
+    def test_adapter_is_explicit_and_never_uses_a_shell(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(sim.subprocess, "run") as proc:
+            self.assertRaises(sim.SimulationOnlyGuardError, sim.main,
+                              ["read-infopad", "--sim-config", sim.CONFIG_1080])
+            proc.assert_not_called()
+            proc.return_value.stdout = json.dumps(dict(snapshot(), ok=True)).encode()
+            client = sim.FluentOemSimClient(adapter=Path(sys.executable))
+            self.assertEqual(client.execute("read-infopad", mode="sim", preset=sim.CONFIG_1080)["counts"]["warning"], 1)
+            self.assertEqual([json.loads(c.kwargs["input"])["mode"] for c in proc.call_args_list], ["sim", "sim"])
+            self.assertTrue(all(not c.kwargs.get("shell") for c in proc.call_args_list))
 
     def test_proof_requires_matching_restored_catalogs(self):
         owner = "OEMFluentConfig_" + "0"*32
         restored = {key: dict(files=n, sha256=c*64)
                     for key, n, c in (("database", 10, "d"), ("methods", 3, "a"), ("workspaces", 2, "b"))}
-        snapshot = dict(restored, verified=True, retained=True, path=sim.REMOTE_BACKUPS_ROOT + chr(92) + owner,
+        snapshot = dict(restored, verified=True, retained=True, path="backup/" + owner,
                         system_config_sha256="e"*64, worklist_sha256="a"*64, database_backup_sha256="d"*64)
         sim.verify_snapshot(snapshot, owner, "e"*64, restored)
         for key in restored:
@@ -107,17 +144,17 @@ class Simulator(unittest.TestCase):
         env = {"FLUENT_SIM_HOST": "192.0.2.10", "FLUENT_BLOCKED_REAL_HOSTS": "198.51.100.10"}
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(sim.assert_not_real_lab_host(env["FLUENT_SIM_HOST"]), "192.0.2.10")
-            for host in ("", "198.51.100.10", "192.0.2.11", "unlisted.example"):
+            for host in ("", "198.51.100.10", "sim-host.example", "other.example"):
                 with self.assertRaises(sim.SimulationOnlyGuardError):
                     sim.assert_not_real_lab_host(host)
-            for host, blocked in (("sim.example", "device.example, SIM.EXAMPLE."),
+            for host, blocked in (("sim-host.example", "device.example, SIM-HOST.EXAMPLE."),
                                   ("192.0.2.10", "::ffff:192.0.2.10")):
                 os.environ.update(FLUENT_SIM_HOST=host, FLUENT_BLOCKED_REAL_HOSTS=blocked)
                 with self.assertRaises(sim.SimulationOnlyGuardError):
                     sim.assert_not_real_lab_host(host)
 
     def test_blocked_alias_before_connection(self):
-        with patch.dict(os.environ, {"FLUENT_SIM_HOST": "sim.example", "FLUENT_SIM_USER": "example",
+        with patch.dict(os.environ, {"FLUENT_SIM_HOST": "sim-host.example", "FLUENT_SIM_USER": "example",
                                     "FLUENT_SIM_KEY": __file__, "FLUENT_BLOCKED_REAL_HOSTS": "blocked.example"}), \
                 patch.object(sim, "_addresses", return_value={"192.0.2.10"}), \
                 patch.object(sim.socket, "create_connection") as connect:
@@ -131,7 +168,7 @@ class Simulator(unittest.TestCase):
         sftp = client.open_sftp.return_value.__enter__.return_value
         sftp.open.return_value.__enter__.return_value.read.return_value = json.dumps(snapshot()).encode()
         with patch.dict(sys.modules, {"paramiko": ssh}), patch.dict(os.environ, {
-                "FLUENT_SIM_HOST": "sim.example", "FLUENT_SIM_USER": "example",
+                "FLUENT_SIM_HOST": "sim-host.example", "FLUENT_SIM_USER": "example",
                 "FLUENT_SIM_KEY": __file__, "FLUENT_BLOCKED_REAL_HOSTS": ""}), \
                 patch.object(sim, "_addresses", return_value={"192.0.2.10"}), \
                 patch.object(sim.socket, "create_connection"):

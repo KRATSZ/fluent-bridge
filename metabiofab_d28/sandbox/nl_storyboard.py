@@ -14,6 +14,8 @@ from typing import Any
 from metabiofab_d28 import MODEL_STANDARD
 from metabiofab_d28.evidence.common import sanitize_text
 
+from .chassis import FLUENT_FAMILY, MODEL_HINT
+
 STORYBOARD_SCHEMA = "metabiofab.d28.nl_storyboard.v1"
 SAFETY_NOTICE_ZH = "仅用于非操作性三维展示预演，不可直接驱动真机。"
 SAFETY_NOTICE_EN = "Non-operational 3D visual previz only. Must NOT be used to drive physical lab hardware."
@@ -71,6 +73,7 @@ DEVICES: dict[str, dict[str, str]] = {
 
 STATIONS: dict[str, dict[str, str]] = {
     "27/4": {"id": "27/4", "label_zh": "27/4 1000µL 吸头位", "label_en": "27/4 1000µL Tip Rack"},
+    "waste_chute": {"id": "waste_chute", "label_zh": "废吸头槽", "label_en": "Tip Waste Chute"},
     "33/4": {"id": "33/4", "label_zh": "33/4 96孔透明底黑板位", "label_en": "33/4 96-Well Assay Plate"},
     "33/5": {"id": "33/5", "label_zh": "33/5 12槽试剂槽", "label_en": "33/5 12-Channel Trough"},
     "3-1": {"id": "3-1", "label_zh": "3-1 出板交接位 (Hotel Pos 11)", "label_en": "3-1 Outbound Handover (Pos 11)"},
@@ -80,6 +83,17 @@ STATIONS: dict[str, dict[str, str]] = {
     "centrifuge": {"id": "centrifuge", "label_zh": "Hettich 离心机装板位", "label_en": "Hettich Centrifuge Bay"},
     "xpeel": {"id": "xpeel", "label_zh": "Brooks XPeel 揭膜工位", "label_en": "Brooks XPeel Stage"},
 }
+
+D28_STATIONS = frozenset(STATIONS)
+D28_DEVICES = frozenset(DEVICES)
+for _model, _spec in FLUENT_FAMILY.items():
+    for _arm in _spec["arms"]:
+        _id = f"fluent{_model}_{_arm.lower()}"
+        DEVICES.setdefault(_id, {"id": _id, "name_zh": f"Fluent {_model} {_arm}",
+                                 "name_en": f"Fluent {_model} {_arm}", "zone": "fluent_deck"})
+    for _id in _spec["preview_stations_mm"]:
+        STATIONS[_id] = {"id": _id, "label_zh": _id, "label_en": _id}
+
 
 PRESET_SCENARIOS: list[dict[str, str]] = [
     {
@@ -110,9 +124,9 @@ PRESET_SCENARIOS: list[dict[str, str]] = [
         ),
     },
     {
-        "id": "preset_island_replay",
-        "title_zh": "④ 真机空板读板路线预演",
-        "title_en": "4. Empty-Plate Reader Transfer Previz",
+        "id": "preset_Island_replay",
+        "title_zh": "④ 整岛空板读板路线预演",
+        "title_en": "4. Island Empty-Plate Reader Transfer Previz",
         "prompt": (
             "大族机械臂从 3-1 取空板送至转向台转向，然后装入 Infinite 200 PRO 酶标仪测量 OD600，"
             "读板结束后出板经转向台回程放回 4-1。"
@@ -156,11 +170,21 @@ def _extract_stations(text: str) -> list[str]:
     return found
 
 
-def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str, Any]:
+def compile_nl_storyboard(prompt: str, preset_id: str | None = None,
+                          instrument_model: str = "780") -> dict[str, Any]:
     """Compile a Chinese or English natural language experiment prompt into a validated storyboard."""
+    model = str(instrument_model)
+    if model not in FLUENT_FAMILY:
+        raise ValueError(MODEL_HINT)
+    spec = FLUENT_FAMILY[model]
+    warnings = []
     clean_prompt = sanitize_text((prompt or "").strip())
     if not clean_prompt:
-        clean_prompt = PRESET_SCENARIOS[0]["prompt"]
+        if spec["has_island"]:
+            warnings.append("描述为空。以下是 D28 默认示例，请输入实验描述或选择预设。")
+            clean_prompt = PRESET_SCENARIOS[0]["prompt"]
+        else:
+            warnings.append("描述为空。请输入实验描述或选择预设。")
 
     low = clean_prompt.lower()
     clauses = [c.strip() for c in _SPLIT_RE.split(clean_prompt) if c.strip()]
@@ -180,8 +204,21 @@ def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str
     want_gradient = _has_any(low, ("梯度", "稀释", "混匀", "gradient", "serial dilution", "mix"))
     want_return_33_4 = _has_any(low, ("收回", "回收", "回到 33/4", "回 33/4", "return to 33/4", "back to 33/4"))
 
-    # If the user gave a very short/generic prompt, default to a coherent Fluent -> Reader loop
-    if not any((want_fca, want_mca, want_rga, want_arm, want_turntable, want_reader, want_centrifuge, want_xpeel, want_recovery)):
+    if not spec["has_island"]:
+        want_rga = want_rga or _has_any(low, ("搬板", "搬运", "transfer", "move plate"))
+        if want_reader or want_turntable or want_centrifuge or want_xpeel or _has_any(low, ("大族", "hans", "整岛")):
+            warnings.append(f"Fluent {model} 为独立工作站，已略过 D28 外部设备。")
+        if want_mca and "MCA96" not in spec["arms"]:
+            warnings.append("Fluent 480 无 MCA96。可改用 FCA 或 RGA 预演。")
+            want_mca = False
+            want_fca = _has_any(low, ("fca", "8通道", "8-channel"))
+        if not warnings and not (want_rga or want_mca or want_fca):
+            warnings.append("未识别到支持的动作。请尝试“FCA 加液”或“RGA 搬板”。")
+
+    # The existing D28 default is the complete Fluent -> Reader loop.
+    if spec["has_island"] and not any((want_fca, want_mca, want_rga, want_arm, want_turntable, want_reader,
+                                      want_centrifuge, want_xpeel, want_recovery)):
+        warnings.append("未识别到具体动作。以下是 D28 默认示例。")
         want_fca = want_rga = want_arm = want_turntable = want_reader = True
 
     steps: list[dict[str, Any]] = []
@@ -231,8 +268,37 @@ def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str
         if move_plate:
             plate_loc = to_st
 
-    # --- Branch 1: Exception / Recovery / Safe Avoidance ---
-    if want_recovery:
+    # A standalone preview uses only named, illustrative nests inside this
+    # chassis. Never send a D28 hotel or reader coordinate to another deck.
+    if not spec["has_island"]:
+        numbers = re.findall(r"(?:板位|plate[_ ]?|孔板)\s*(\d+)", low)
+        plates = [f"plate_{n}" for n in numbers]
+        if any(st not in spec["preview_stations_mm"] for st in plates):
+            warnings.append(f"Fluent {model} 示例台面没有指定板位，请重新选择。")
+        else:
+            plate = plates[0] if plates and (not want_rga or len(plates) > 1) else "plate_1"
+            if want_fca and (not want_mca or "fca" in low):
+                device = f"fluent{model}_fca"
+                add_step(device, "pick_tips", 3.5, "tips", "tips", "FCA 取吸头", "FCA picks tips",
+                         "on_deck", "fluent_deck")
+                add_step(device, "aspirate_dispense", 6.5, "trough", plate, f"FCA 向板位 {plate[-1]} 加液",
+                         f"FCA dispenses to {plate}", "dispensing_fca", "fluent_deck")
+                if want_gradient:
+                    add_step(device, "serial_dilution_mix", 6, plate, plate, "FCA 混匀", "FCA mixes",
+                             "gradient_mixed", "fluent_deck")
+                add_step(device, "drop_tips", 2.5, plate, "waste", "FCA 退头", "FCA drops tips",
+                         "on_deck", "fluent_deck")
+            if want_mca:
+                add_step(f"fluent{model}_mca96", "mca96_bulk_dispense", 7, "trough", plate,
+                         f"MCA96 整板移液至板位 {plate[-1]}", f"MCA96 dispenses to {plate}",
+                         "dispensing_mca96", "fluent_deck")
+            if want_rga:
+                dest = plates[-1] if plates else "plate_2"
+                add_step(f"fluent{model}_rga", "rga_transfer", 5, plate, dest,
+                         f"RGA 搬板 · 板位 {plate[-1]} → {dest[-1]}", f"RGA transfers {plate} to {dest}",
+                         "on_deck", "fluent_deck")
+
+    elif want_recovery:
         add_step(
             device="reader_200pro",
             action="fault_over_alert",
@@ -373,7 +439,7 @@ def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str
                 action="drop_tips",
                 duration=2.5,
                 from_st="33/4",
-                to_st="27/4",
+                to_st="waste_chute",
                 title_zh="FCA 8 通道移至废头位退头并复位",
                 title_en="FCA 8-channel arm drops tips to waste chute and homes",
                 plate_state="at_33_4",
@@ -586,7 +652,7 @@ def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str
         )
     )
     # Also retain explicitly mentioned valid stations
-    for st in _extract_stations(clean_prompt):
+    for st in _extract_stations(clean_prompt) if spec["has_island"] else ():
         if st not in stations_involved:
             stations_involved.append(st)
 
@@ -596,7 +662,9 @@ def compile_nl_storyboard(prompt: str, preset_id: str | None = None) -> dict[str
         "schema": STORYBOARD_SCHEMA,
         "non_operational": True,
         "evidence_level": "visual_illustration",
-        "model_standard": MODEL_STANDARD,
+        "instrument_model": model,
+        "model_standard": MODEL_STANDARD if spec["has_island"] else f"Tecan Fluent {model}",
+        "warnings": warnings,
         "safety_notice_zh": SAFETY_NOTICE_ZH,
         "safety_notice_en": SAFETY_NOTICE_EN,
         "preset_id": preset_id,
@@ -621,15 +689,25 @@ def validate_storyboard(doc: dict[str, Any]) -> None:
         raise ValueError("non_operational MUST be boolean True")
     if doc.get("evidence_level") != "visual_illustration":
         raise ValueError("evidence_level MUST be 'visual_illustration'")
-    if doc.get("model_standard") != MODEL_STANDARD:
-        raise ValueError(f"model_standard MUST be {MODEL_STANDARD!r}")
+    model = doc.get("instrument_model", "780")
+    if model not in FLUENT_FAMILY:
+        raise ValueError(MODEL_HINT)
+    spec = FLUENT_FAMILY[model]
+    standard = MODEL_STANDARD if spec["has_island"] else f"Tecan Fluent {model}"
+    if doc.get("model_standard") != standard:
+        raise ValueError(f"model_standard MUST be {standard!r}")
+    allowed_devices = D28_DEVICES if spec["has_island"] else {f"fluent{model}_{a.lower()}" for a in spec["arms"]}
+    allowed_stations = D28_STATIONS if spec["has_island"] else spec["preview_stations_mm"]
     if not doc.get("safety_notice_zh") or not doc.get("safety_notice_en"):
         raise ValueError("bilingual safety notices are required")
     devices = doc.get("devices_involved")
-    if not isinstance(devices, list) or not devices or any(d not in DEVICES for d in devices):
+    if (not spec["has_island"] and doc.get("warnings") and doc.get("steps") == []
+            and devices == [] and doc.get("stations_involved") == [] and doc.get("total_duration_sec") == 0):
+        return  # Unsupported request: keep its explanation, no invented activity.
+    if not isinstance(devices, list) or not devices or any(d not in allowed_devices for d in devices):
         raise ValueError(f"invalid devices_involved: {devices!r}")
     stations = doc.get("stations_involved")
-    if not isinstance(stations, list) or not stations or any(s not in STATIONS for s in stations):
+    if not isinstance(stations, list) or not stations or any(s not in allowed_stations for s in stations):
         raise ValueError(f"invalid stations_involved: {stations!r}")
     steps = doc.get("steps")
     if not isinstance(steps, list) or not steps:
@@ -639,10 +717,12 @@ def validate_storyboard(doc: dict[str, Any]) -> None:
     for idx, step in enumerate(steps, start=1):
         if step.get("step_index") != idx:
             raise ValueError(f"step_index mismatch at {idx}")
-        if step.get("device") not in DEVICES:
+        if step.get("device") not in devices:
             raise ValueError(f"unknown device at step {idx}: {step.get('device')!r}")
-        if step.get("from_station") not in STATIONS or step.get("to_station") not in STATIONS:
+        if step.get("from_station") not in stations or step.get("to_station") not in stations:
             raise ValueError(f"unknown station at step {idx}")
+        if model == "780" and step.get("action") == "drop_tips" and step["to_station"] != "waste_chute":
+            raise ValueError("Fluent 780 drops tips only at the waste chute")
         if step.get("evidence_level") != "visual_illustration" or step.get("non_operational") is not True:
             raise ValueError(f"step {idx} violates non-operational visual_illustration guard")
         t0, t1 = float(step["t_start_sec"]), float(step["t_end_sec"])
@@ -673,9 +753,10 @@ def build_all_presets() -> list[dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compile NL experiment description to non-operational 3D storyboard.")
-    parser.add_argument("prompt", nargs="?", default=PRESET_SCENARIOS[0]["prompt"])
+    parser.add_argument("prompt", nargs="?", default="")
+    parser.add_argument("--instrument-model", choices=FLUENT_FAMILY, default="780")
     args = parser.parse_args()
-    sb = compile_nl_storyboard(args.prompt)
+    sb = compile_nl_storyboard(args.prompt, instrument_model=args.instrument_model)
     print(json.dumps(sb, ensure_ascii=False, indent=2))
 
 
